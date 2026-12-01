@@ -7,6 +7,7 @@ import numpy as np
 import torch
 
 from vllm.config import VllmConfig
+from vllm.config.engram import model_has_engram_layers
 from vllm.config.lwd import LwdConnectionId
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
@@ -48,12 +49,34 @@ def _validate_lwd_v2_config(vllm_config: VllmConfig) -> None:
     parallel_config = vllm_config.parallel_config
     if parallel_config.enable_batch_sharded_sampling:
         raise ValueError("[LWD] MRV2 does not support batch-sharded sampling")
-    if parallel_config.prefill_context_parallel_size != 1:
-        raise ValueError("[LWD] MRV2 PCP support is deferred")
+    if parallel_config.prefill_context_parallel_size > 1:
+        _validate_lwd_pcp_config(vllm_config)
     if parallel_config.decode_context_parallel_size != 1:
         raise ValueError("[LWD] MRV2 DCP support is deferred")
     if parallel_config.enable_dbo:
         raise ValueError("[LWD] MRV2 DBO is not supported")
+
+
+def _validate_lwd_pcp_config(vllm_config: VllmConfig) -> None:
+    """First-version scope of PCP on the cloud: text-only models, MTP only.
+
+    The PCP manager's own `validate_config` still applies on top; these are
+    the combinations LWD has not analysed.
+    """
+    speculative_config = vllm_config.speculative_config
+    if speculative_config is not None and speculative_config.method != "mtp":
+        raise ValueError(
+            "[LWD] MRV2 PCP supports standard MTP only; DSpark with PCP is deferred"
+        )
+    model_config = vllm_config.model_config
+    if model_config is None:
+        return
+    if model_config.is_multimodal_model:
+        raise ValueError(
+            "[LWD] MRV2 PCP supports text-only models; MM inputs are deferred"
+        )
+    if model_has_engram_layers(model_config):
+        raise ValueError("[LWD] MRV2 PCP with Engram layers is deferred")
 
 
 class LwdCloudModelRunnerMixin(GPUModelRunner):
