@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from types import SimpleNamespace
+from unittest import mock
+
 import pytest
 import torch
 from transformers import PreTrainedConfig
@@ -18,12 +21,15 @@ from vllm.distributed.parallel_state import (
     init_distributed_environment,
     initialize_model_parallel,
 )
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.lwd import model_runner as lwd_model_runner_module
 from vllm.v1.worker.gpu.lwd.model_runner import (
     LwdCloudModelRunnerV2,
     _validate_lwd_v2_config,
 )
 from vllm.v1.worker.gpu.lwd.model_state import LwdCloudModelState
 from vllm.v1.worker.gpu.lwd.mtp_speculator import LwdCloudMTPSpeculator
+from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.worker_base import WorkerBase
 
@@ -92,6 +98,40 @@ def test_lwd_v2_rejects_deferred_context_parallelism() -> None:
         _validate_lwd_v2_config(config)
 
 
+def test_lwd_sample_collects_down_payload_on_the_pcp0_tp0_rank_only(
+    monkeypatch,
+) -> None:
+    """Under PCP every PCP rank restores the global hidden states. Only
+    (PCP 0, TP 0), the rank the executor reports and the endpoint sends from,
+    collects the DOWN payload; the other ranks still sample."""
+    pcp_group = SimpleNamespace(rank_in_group=1)
+    monkeypatch.setattr(lwd_model_runner_module, "get_pcp_group", lambda: pcp_group)
+    monkeypatch.setattr(
+        lwd_model_runner_module,
+        "get_tp_group",
+        lambda: SimpleNamespace(rank_in_group=0),
+    )
+    native_sample = mock.Mock(return_value=(None, None, None))
+    monkeypatch.setattr(GPUModelRunner, "sample", native_sample)
+    runner = LwdCloudModelRunnerV2.__new__(LwdCloudModelRunnerV2)
+    runner.model_state = mock.Mock()
+    runner.model_state.take_lwd_sample_logits.return_value = None
+    runner._lwd_pending_down_payload = "collected earlier"
+    batch = InputBatch.make_dummy(1, 2, InputBuffers(1, 2, torch.device("cpu")))
+
+    # The TP0 rank of another PCP slice samples and leaves the payload alone.
+    runner.sample(torch.zeros(2, 1), batch, None)
+    native_sample.assert_called_once()
+    runner.model_state.clear_lwd_sample_logits.assert_not_called()
+    assert runner._lwd_pending_down_payload == "collected earlier"
+
+    # (PCP 0, TP 0) collects: it clears the captured logits first.
+    pcp_group.rank_in_group = 0
+    runner.sample(torch.zeros(2, 1), batch, None)
+    runner.model_state.clear_lwd_sample_logits.assert_called_once()
+    assert runner._lwd_pending_down_payload is None
+
+
 def test_lwd_v2_rejects_batch_sharded_sampling() -> None:
     config = VllmConfig()
     config.parallel_config.enable_batch_sharded_sampling = True
@@ -133,6 +173,7 @@ def test_lwd_v2_dspark_allows_cudagraphs(tmp_path) -> None:
 
 def test_lwd_v2_rejects_dspark_adaptive_verification(tmp_path) -> None:
     config = _dspark_config(tmp_path)
+    assert config.speculative_config is not None
     config.speculative_config.enable_adaptive_verification = True
 
     with pytest.raises(ValueError, match="adaptive verification is deferred"):

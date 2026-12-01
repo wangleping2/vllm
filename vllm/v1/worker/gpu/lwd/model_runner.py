@@ -8,7 +8,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.config.lwd import LwdConnectionId
-from vllm.distributed.parallel_state import get_tp_group
+from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.lwd_control.lwd_comm.lwd_id_adapter import parse_edge_id
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -211,7 +211,12 @@ class LwdCloudModelRunnerMixin(GPUModelRunner):
         input_batch: InputBatch,
         grammar_output: GrammarOutput | None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
-        wire_endpoint = get_tp_group().rank_in_group == 0
+        # Under PCP every PCP rank restores the global hidden states, so the
+        # DOWN payload is collected on (PCP 0, TP 0) only: the rank the
+        # executor reports and the data-plane endpoint sends from.
+        wire_endpoint = (
+            get_tp_group().rank_in_group == 0 and get_pcp_group().rank_in_group == 0
+        )
         if not wire_endpoint:
             return super().sample(hidden_states, input_batch, grammar_output)
         sample_hidden_states = hidden_states[input_batch.logits_indices]
