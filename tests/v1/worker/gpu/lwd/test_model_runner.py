@@ -90,11 +90,41 @@ def distributed_runtime(monkeypatch):
         destroy_model_parallel()
 
 
-def test_lwd_v2_rejects_deferred_context_parallelism() -> None:
-    config = VllmConfig()
+def test_lwd_v2_allows_pcp_for_text_models(tmp_path) -> None:
+    config = VllmConfig(model_config=_model_config(tmp_path))
     config.parallel_config.prefill_context_parallel_size = 2
 
-    with pytest.raises(ValueError, match="PCP support is deferred"):
+    _validate_lwd_v2_config(config)
+
+
+def test_lwd_v2_pcp_rejects_dspark(tmp_path) -> None:
+    """DSpark with PCP is not analysed for LWD yet; standard MTP is."""
+    config = _dspark_config(tmp_path)
+    config.parallel_config.prefill_context_parallel_size = 2
+
+    with pytest.raises(ValueError, match="DSpark with PCP is deferred"):
+        _validate_lwd_v2_config(config)
+
+
+def test_lwd_v2_pcp_rejects_multimodal_models(tmp_path, monkeypatch) -> None:
+    config = VllmConfig(model_config=_model_config(tmp_path))
+    config.parallel_config.prefill_context_parallel_size = 2
+    monkeypatch.setattr(
+        type(config.model_config), "is_multimodal_model", property(lambda self: True)
+    )
+
+    with pytest.raises(ValueError, match="MM inputs are deferred"):
+        _validate_lwd_v2_config(config)
+
+
+def test_lwd_v2_pcp_rejects_engram_layers(tmp_path, monkeypatch) -> None:
+    config = VllmConfig(model_config=_model_config(tmp_path))
+    config.parallel_config.prefill_context_parallel_size = 2
+    monkeypatch.setattr(
+        lwd_model_runner_module, "model_has_engram_layers", lambda _config: True
+    )
+
+    with pytest.raises(ValueError, match="with Engram layers is deferred"):
         _validate_lwd_v2_config(config)
 
 
