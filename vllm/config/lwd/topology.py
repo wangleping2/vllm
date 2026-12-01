@@ -397,6 +397,13 @@ class LwdInstance:
     whose ``attach`` equals that endpoint; ``attach`` sends this instance's
     frontend to that primary instead of launching a second engine. Omitted =
     no attachment, i.e. an independent engine."""
+    prefill_context_parallel_size: LwdCount = 1
+    """Prefill context parallel size of a cloud instance. Each of its DPs
+    lists ``tensor parallel size x prefill_context_parallel_size`` ranks,
+    ordered as a ``[pcp, tp]`` grid: the TP ranks of PCP rank 0 first, as in
+    the native rank layout. Device comm only; host comm has no topology
+    ranks and the cloud's own launch decides. Edge instances run without
+    PCP, so they must leave this at 1."""
 
     @field_validator("dp")
     @classmethod
@@ -528,6 +535,11 @@ class LwdTopology:
         canonical = asdict(topology)
         canonical.pop("digest", None)
         canonical.pop("frontend_digest", None)
+        # A default PCP size keeps the digest of a topology written before the
+        # field existed, so an unchanged plan keeps its identity.
+        for instance in (*canonical["edges"], *canonical["clouds"]):
+            if instance["prefill_context_parallel_size"] == 1:
+                del instance["prefill_context_parallel_size"]
         canonical["instance_links"] = sorted(
             canonical["instance_links"],
             key=lambda link: (link["edge"], link["cloud"]),
@@ -661,6 +673,12 @@ class LwdTopology:
                     "data_plane_comm=host (no global comm domain; "
                     "links are established from addr/data_port)"
                 )
+            if instance.prefill_context_parallel_size != 1:
+                raise ValueError(
+                    "[LWD] prefill_context_parallel_size needs topology ranks: "
+                    "omit it when data_plane_comm=host, the cloud's own "
+                    "launch sets its prefill context parallel size"
+                )
         if self.deployment.hccl_world_size is not None:
             raise ValueError(
                 "[LWD] hccl_world_size must be omitted when "
@@ -750,10 +768,22 @@ class LwdTopology:
                 raise ValueError(
                     "[LWD] Edge DPs must share their instance's ranks/address"
                 )
+            if edge.prefill_context_parallel_size != 1:
+                raise ValueError(
+                    "[LWD] prefill_context_parallel_size applies to cloud "
+                    "instances only: the edge embeds the prompt and has no "
+                    "sequence attention to split"
+                )
         for cloud in self.clouds:
             if len({len(dp.ranks) for dp in cloud.dp}) != 1:
                 raise ValueError(
                     "[LWD] Cloud instance must split its ranks equally among DPs"
+                )
+            pcp_size = cloud.prefill_context_parallel_size
+            if len(cloud.dp[0].ranks) % pcp_size:
+                raise ValueError(
+                    "[LWD] ranks per DP of a cloud instance must be a multiple "
+                    f"of prefill_context_parallel_size {pcp_size}"
                 )
         # Edge DPs reuse an allocation; edge_share also reuses it across instances.
         edges = self.edges

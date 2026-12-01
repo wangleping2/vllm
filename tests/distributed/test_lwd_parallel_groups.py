@@ -30,6 +30,7 @@ def _instance(
                 "addr": address,
                 "ranks": group,
                 **({"ctrl_port": 5550 + index} if cloud else {}),
+                **({"coord_port": 8150 + index} if cloud and coordination else {}),
             }
             for index, group in enumerate(ranks)
         ],
@@ -214,6 +215,158 @@ def test_rank_outside_the_world_has_no_tp_group() -> None:
         spec.tp_group_of(2)
 
 
+def _with_pcp(instance: dict[str, Any], pcp_size: int) -> dict[str, Any]:
+    instance["prefill_context_parallel_size"] = pcp_size
+    return instance
+
+
+def test_cloud_pcp_grid_splits_each_dp_into_tp_rows_and_pcp_columns() -> None:
+    spec = LwdParallelGroupsSpec.from_topology(
+        _topology(
+            "lwd_cluster",
+            [_instance(0, [[0, 1]], cloud=False)],
+            [_with_pcp(_instance(0, [[2, 3, 4, 5]], cloud=True), 2)],
+            [(0, 0)],
+        )
+    )
+
+    # Each PCP rank has the TP group of its grid row ...
+    assert spec.tp_groups == ((0, 1), (2, 3), (4, 5))
+    # ... and each TP position has the PCP group of its grid column; the
+    # edge, which runs without PCP, keeps singletons.
+    assert spec.pcp_groups == ((0,), (1,), (2, 4), (3, 5))
+    assert spec.pcp_group_of(3) == (3, 5)
+    assert spec.dp_groups == spec.singleton_groups
+    # Experts are sharded over every rank of the instance, PCP included.
+    assert spec.ep_groups == ((0, 1), (2, 3, 4, 5))
+    assert spec.channel_endpoints == (
+        LwdChannelEndpoints(LwdConnectionId(0, 0, 0), 0, 2),
+    )
+
+
+def test_pcp_keeps_co_located_dp_groups_by_grid_position() -> None:
+    cloud = _with_pcp(_instance(0, [[1, 2, 3, 4], [5, 6, 7, 8]], cloud=True), 2)
+    spec = LwdParallelGroupsSpec.from_topology(
+        _topology(
+            "lwd_cluster",
+            [_instance(0, [[0], [0]], cloud=False)],
+            [cloud],
+            [(0, 0)],
+        )
+    )
+
+    assert spec.tp_groups == ((0,), (1, 2), (3, 4), (5, 6), (7, 8))
+    assert spec.pcp_groups == ((0,), (1, 3), (2, 4), (5, 7), (6, 8))
+    # DP groups still pair the same (pcp, tp) position of every DP, which is
+    # what the native DP groups of a DP x PCP x TP layout hold.
+    assert spec.dp_groups == ((0,), (1, 5), (2, 6), (3, 7), (4, 8))
+    assert spec.engram_dp_groups == ((0,), (1, 5), (2, 6), (3, 7), (4, 8))
+    assert spec.channel_endpoints == (
+        LwdChannelEndpoints(LwdConnectionId(0, 0, 0), 0, 1),
+        LwdChannelEndpoints(LwdConnectionId(0, 0, 1), 0, 5),
+    )
+
+
+def test_every_edge_connection_lands_on_the_cloud_leader() -> None:
+    """The V2 runner collects the DOWN payload on (PCP 0, TP 0) and the worker
+    sends it from the endpoint, so the cloud endpoint is the leader rank of
+    the DP whatever the edge id; it used to rotate by edge id."""
+    spec = LwdParallelGroupsSpec.from_topology(
+        _topology(
+            "lwd_cluster",
+            [
+                _instance(0, [[0]], cloud=False, coordination=True),
+                _instance(1, [[1]], cloud=False, coordination=True),
+            ],
+            [_instance(0, [[2, 3]], cloud=True, coordination=True)],
+            [(0, 0), (1, 0)],
+        )
+    )
+
+    assert spec.channel_endpoints == (
+        LwdChannelEndpoints(LwdConnectionId(0, 0, 0), 0, 2),
+        LwdChannelEndpoints(LwdConnectionId(1, 0, 0), 1, 2),
+    )
+
+
+def _pcp_device_config(
+    role: str,
+    *,
+    topology_pcp: int,
+    launch_pcp: int | None = None,
+    launch_tp: int | None = None,
+) -> Any:
+    """Device layout of one edge (rank 0) and one cloud DP on a tp=2 x pcp
+    grid; the launch sizes default to what the edge (PCP=1) and the cloud
+    are started with."""
+    cloud = _instance(0, [list(range(1, 1 + 2 * topology_pcp))], cloud=True)
+    if topology_pcp != 1:
+        _with_pcp(cloud, topology_pcp)
+    topology = _topology(
+        "lwd_cluster", [_instance(0, [[0]], cloud=False)], [cloud], [(0, 0)]
+    )
+    return SimpleNamespace(
+        lwd_config=LwdConfig.from_topology("device_topology.yaml", role, 0, topology),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=(
+                topology_pcp if launch_pcp is None else launch_pcp
+            ),
+            decode_context_parallel_size=1,
+            enable_elastic_ep=False,
+            data_parallel_size=1,
+            tensor_parallel_size=launch_tp
+            if launch_tp is not None
+            else (1 if role == "edge" else 2),
+        ),
+        engram_config=None,
+        model_config=None,
+    )
+
+
+def test_pcp_launch_matches_the_topology_on_both_sides() -> None:
+    lwd_check_parallel_config(_pcp_device_config("cloud", topology_pcp=2))
+    lwd_check_parallel_config(_pcp_device_config("edge", topology_pcp=2, launch_pcp=1))
+
+
+def test_derived_draft_config_with_pcp_one_passes_the_config_check() -> None:
+    """The Ascend replicated draft is built from a PCP=1 copy of the cloud
+    config, which runs through `VllmConfig.__post_init__` again; only the
+    launched PCP size is compared to the topology, at worker init."""
+    lwd_check_parallel_config(_pcp_device_config("cloud", topology_pcp=2, launch_pcp=1))
+
+
+def test_tensor_parallel_size_counts_tp_ranks_per_pcp_rank() -> None:
+    """Four ranks per DP with PCP=2 are two TP ranks per PCP rank, not four."""
+    with pytest.raises(ValueError, match="tensor parallel size 4 != 2 TP ranks"):
+        lwd_check_parallel_config(
+            _pcp_device_config("cloud", topology_pcp=2, launch_tp=4)
+        )
+
+
+@pytest.mark.parametrize(
+    "side,enable,error",
+    [
+        (
+            "edge",
+            {"prefill_context_parallel_size": 2},
+            "prefill context parallelism on the edge instance",
+        ),
+        ("cloud", {"decode_context_parallel_size": 2}, "decode context parallelism"),
+    ],
+)
+def test_config_check_rejects_unsupported_context_parallelism(
+    side: str, enable: dict[str, int], error: str
+) -> None:
+    """PCP belongs to the cloud; the edge and DCP stay rejected."""
+    config = _pcp_device_config(side, topology_pcp=1 if side == "edge" else 2)
+    for name, value in enable.items():
+        setattr(config.parallel_config, name, value)
+
+    with pytest.raises(NotImplementedError, match=error):
+        lwd_check_parallel_config(config)
+
+
 def _host_config(
     role: str,
     tensor_parallel_size: int,
@@ -269,6 +422,7 @@ def _host_config(
             tensor_parallel_size=tensor_parallel_size,
         ),
         engram_config=None,
+        model_config=None,
     )
 
 
@@ -291,6 +445,7 @@ def _device_config(role: str, *, dp_count: int, dp_size: int) -> Any:
             tensor_parallel_size=1,
         ),
         engram_config=None,
+        model_config=None,
     )
 
 
