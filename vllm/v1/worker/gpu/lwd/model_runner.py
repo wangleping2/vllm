@@ -118,6 +118,12 @@ class LwdCloudModelRunnerMixin(GPUModelRunner):
     def _install_lwd_model_wrapper(self) -> None:
         return
 
+    def initialize_kv_cache(self, *args: Any, **kwargs: Any) -> None:
+        super().initialize_kv_cache(*args, **kwargs)
+        # The PCP manager gets its block tables here; the model state plans
+        # the prompt window on the global batch it keeps.
+        self.model_state.pcp_manager = self.pcp_manager
+
     def _lwd_request_connection(self, req_id: str) -> LwdConnectionId:
         stamped = getattr(self, "_lwd_request_connections", {}).get(req_id)
         if stamped is not None:
