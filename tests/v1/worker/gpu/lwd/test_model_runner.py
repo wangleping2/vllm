@@ -15,6 +15,7 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.config.model import ModelConfig
+from vllm.config.multimodal import MultiModalConfig
 from vllm.config.speculative import SpeculativeConfig
 from vllm.distributed.parallel_state import (
     destroy_model_parallel,
@@ -106,15 +107,30 @@ def test_lwd_v2_pcp_rejects_dspark(tmp_path) -> None:
         _validate_lwd_v2_config(config)
 
 
-def test_lwd_v2_pcp_rejects_multimodal_models(tmp_path, monkeypatch) -> None:
+def _multimodal_pcp_config(tmp_path, *, language_model_only: bool) -> VllmConfig:
     config = VllmConfig(model_config=_model_config(tmp_path))
-    config.parallel_config.prefill_context_parallel_size = 2
-    monkeypatch.setattr(
-        type(config.model_config), "is_multimodal_model", property(lambda self: True)
+    config.model_config.multimodal_config = MultiModalConfig(
+        language_model_only=language_model_only
     )
+    config.parallel_config.prefill_context_parallel_size = 2
+    return config
 
-    with pytest.raises(ValueError, match="MM inputs are deferred"):
+
+def test_lwd_v2_pcp_rejects_multimodal_inputs(tmp_path) -> None:
+    config = _multimodal_pcp_config(tmp_path, language_model_only=False)
+
+    with pytest.raises(ValueError, match="language-model-only"):
         _validate_lwd_v2_config(config)
+
+
+def test_lwd_v2_pcp_allows_a_multimodal_model_run_as_language_model(
+    tmp_path,
+) -> None:
+    # --language-model-only sets every modality limit to 0: the model has no
+    # way to receive an MM input under PCP.
+    config = _multimodal_pcp_config(tmp_path, language_model_only=True)
+
+    _validate_lwd_v2_config(config)
 
 
 def test_lwd_v2_pcp_rejects_engram_layers(tmp_path, monkeypatch) -> None:

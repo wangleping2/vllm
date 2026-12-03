@@ -8,7 +8,7 @@ Delivery unit D1 of the PCP/DCP feature and LWD support assessment implements th
 
 | Area | Status |
 | --- | --- |
-| Cloud models | DeepSeek-family text-only DSA (the hash-MoE V4 line). MM models and Engram (V4.1) with PCP are rejected at startup |
+| Cloud models | DeepSeek-family text-only DSA (the hash-MoE V4 line). A multimodal model is accepted only with `--language-model-only`, which sets every per-prompt modality limit to 0. MM inputs and Engram (V4.1) with PCP are rejected at startup |
 | Speculative decoding | standard MTP. DSpark with PCP is rejected at startup |
 | Parallel layout | PCP on the cloud DP only; PP, DCP and elastic EP stay rejected; prefix caching stays rejected (MR5) |
 | Data plane | `device` and `host` transports; the edge runs without PCP |
@@ -71,7 +71,7 @@ The endpoint is the DP's leader rank whatever the edge id. It used to rotate ove
 
 The launched PCP size itself is compared to the topology in `_lwd_initialize_model_parallel`, next to the existing TP check, where only launch configs arrive. vLLM derives draft execution configs from the launch config with `replace` (the Ascend replicated draft runs with PCP=1), and those derived configs run through `__post_init__` again; comparing the PCP size there would reject the MTP draft. A cloud started without `--prefill-context-parallel-size` on a PCP topology therefore fails when its workers build the groups, with a message naming the launched size and the topology's, instead of at config parse time.
 
-The MRV2 runner adds the scope of this version in `_validate_lwd_v2_config`: with PCP it rejects DSpark, MM models and Engram models. G2 (`[LWD] MRV2 PCP support is deferred`) is removed by that same change.
+The MRV2 runner adds the scope of this version in `_validate_lwd_v2_config`: with PCP it rejects DSpark, MM inputs and Engram models. The MM rule keys on the launch flag, not on the architecture: a multimodal model started with `--language-model-only` cannot receive an MM input, so only its text path runs, and the cloud does not load the vision tower at all (the edge owns it). G2 (`[LWD] MRV2 PCP support is deferred`) is removed by that same change.
 
 ## Input chain: plan globally, scatter prompt rows
 

@@ -58,7 +58,7 @@ def _validate_lwd_v2_config(vllm_config: VllmConfig) -> None:
 
 
 def _validate_lwd_pcp_config(vllm_config: VllmConfig) -> None:
-    """First-version scope of PCP on the cloud: text-only models, MTP only.
+    """First-version scope of PCP on the cloud: text-only inputs, MTP only.
 
     The PCP manager's own `validate_config` still applies on top; these are
     the combinations LWD has not analysed.
@@ -72,9 +72,17 @@ def _validate_lwd_pcp_config(vllm_config: VllmConfig) -> None:
     if model_config is None:
         return
     if model_config.is_multimodal_model:
-        raise ValueError(
-            "[LWD] MRV2 PCP supports text-only models; MM inputs are deferred"
-        )
+        multimodal_config = model_config.multimodal_config
+        assert multimodal_config is not None
+        # A multimodal model may still run as a language model: with
+        # --language-model-only every per-prompt modality limit is 0, so no
+        # MM input can reach the PCP path.
+        if not multimodal_config.language_model_only:
+            raise ValueError(
+                "[LWD] MRV2 PCP supports text-only inputs; MM inputs are "
+                "deferred. Start a multimodal model with --language-model-only "
+                "to run it text-only"
+            )
     if model_has_engram_layers(model_config):
         raise ValueError("[LWD] MRV2 PCP with Engram layers is deferred")
 
