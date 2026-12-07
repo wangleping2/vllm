@@ -23,7 +23,7 @@ Link model:
   * the edge never listens: its UP/send and DOWN/recv IOs connect out (UHC1 is
     full-duplex, so which side binds the handshake socket is independent of
     the data direction);
-  * endpoint process within an instance: dp_rank == dp_idx and TP rank 0;
+  * endpoint process within an instance: dp_rank == dp_idx and (PCP rank 0, TP rank 0);
   * warmup: only the edge waits for its links (``wait_ready``, budget
     HS_TIMEOUT_S + 5). The cloud starts before the edges, so it just reports
     the listener bound and adopts edges asynchronously; no cross-world barrier
@@ -43,6 +43,7 @@ from types import SimpleNamespace
 from typing import Any, Literal
 
 import torch
+import torch.distributed as dist
 
 from vllm.config import get_current_vllm_config
 from vllm.config.lwd.topology import (
@@ -51,7 +52,7 @@ from vllm.config.lwd.topology import (
     LwdHostDataPlane,
     LwdQosDataPlane,
 )
-from vllm.distributed.parallel_state import get_tensor_model_parallel_rank
+from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.logger import logger
 from vllm.v1.lwd_comm.data_comm.ucx_channel import LwdUcxListener
 from vllm.v1.lwd_comm.lwd_up_payload import hash_layer_count
@@ -168,10 +169,10 @@ def _link_token(
     return token or 1
 
 
-def _my_dp_identity() -> tuple[int, int]:
-    """(dp_rank, tp_rank) of this process within its OWN instance world --
-    in host comm these are instance-local (the edge and cloud worlds are
-    independent), never global LWD ranks."""
+def _my_dp_rank() -> int:
+    """DP rank of this process within its OWN instance world -- in host comm
+    this is instance-local (the edge and cloud worlds are independent), never
+    a global LWD rank."""
     parallel = get_current_vllm_config().parallel_config
     # `data_parallel_index` keeps the launched DP rank, while
     # `data_parallel_rank` is reset to 0 by
@@ -181,7 +182,23 @@ def _my_dp_identity() -> tuple[int, int]:
     dp_rank = getattr(parallel, "data_parallel_index", None)
     if dp_rank is None:
         dp_rank = getattr(parallel, "data_parallel_rank", 0)
-    return int(dp_rank or 0), int(get_tensor_model_parallel_rank())
+    return int(dp_rank or 0)
+
+
+def _my_instance_rank() -> int:
+    """Rank of this process within its own instance world (host comm)."""
+    return int(dist.get_rank())
+
+
+def lwd_dp_endpoint_rank() -> int:
+    """Rank, within the instance world, of the (PCP 0, TP 0) process of this DP.
+
+    Host links terminate at that one process of a cloud DP. PCP gives every
+    PCP rank a TP0 of its own, so "TP rank 0" alone would let each of them
+    claim the endpoint; the first rank of the DP's `[pcp, tp]` grid does not.
+    """
+    tp = get_tp_group()
+    return tp.ranks[0] - get_pcp_group().rank_in_group * tp.world_size
 
 
 def _hf_attr(cfg: Any, name: str) -> Any:
@@ -445,8 +462,8 @@ def lwd_init_host_channels() -> None:
     the shared engine owns them all); a cloud instance binds one
     listener per its own DP and adopts edges asynchronously. The cloud
     endpoint process owns the connections of its own DP (dp_rank == dp_idx);
-    the edge owns every connection of its instance. In both cases only TP rank
-    0 creates IO objects.
+    the edge owns every connection of its instance. In both cases only the
+    (PCP 0, TP 0) process creates IO objects.
     """
     global _UCX_CHANNELS_INITIALIZED
     if _UCX_CHANNELS_INITIALIZED:
@@ -466,7 +483,7 @@ def lwd_init_host_channels() -> None:
         raise RuntimeError(
             f"[LWD] no DP connections for role={role} instance={instance_id}"
         )
-    dp_rank, tp_rank = _my_dp_identity()
+    dp_rank = _my_dp_rank()
     up_block_mb = _resolve_up_block_mb()
     down_block_mb = _host_plane().down_buffer_size
     # Sidecar deployment: a dedicated transport daemon owns the listeners and
@@ -479,14 +496,16 @@ def lwd_init_host_channels() -> None:
     #
     # A cloud engine owns exactly one DP (its own); ONE edge engine serves every
     # DP connection of its instance, so it holds them all no matter what its own
-    # (always 0) DP index says. TP rank 0 is the endpoint process of each
-    # connection; the other TP ranks own no IO.
+    # (always 0) DP index says. The DP's (PCP 0, TP 0) process is the endpoint
+    # process of each connection; the other ranks own no IO.
     local_conns = [
         conn
         for conn in connections
         if role == "edge" or conn.connection_id.dp_idx == dp_rank
     ]
-    endpoint_conns = local_conns if tp_rank == 0 else []
+    endpoint_conns = (
+        local_conns if _my_instance_rank() == lwd_dp_endpoint_rank() else []
+    )
     links = 2 * len(endpoint_conns)
     need_mb = _host_memory_need_mb(
         links, up_block_mb=up_block_mb, down_block_mb=down_block_mb
@@ -547,11 +566,12 @@ def lwd_init_host_channels() -> None:
         )
     logger.info(
         "[LWD] host data-plane links created for role=%s instance=%d "
-        "dp_rank=%d tp_rank=%d (ios=%s)",
+        "dp_rank=%d rank=%d endpoint_rank=%d (ios=%s)",
         role,
         instance_id,
         dp_rank,
-        tp_rank,
+        _my_instance_rank(),
+        lwd_dp_endpoint_rank(),
         sorted(f"e{e}c{c}/{d}/{ch.value}/{op}" for e, c, d, ch, op in _UCX_IOS),
     )
     if role == "edge":
@@ -770,7 +790,7 @@ def _io(
         raise RuntimeError(
             f"[LWD] this process holds no UCX {op} IO of {channel.value} on "
             f"(edge={edge_id}, cloud={cloud_id}, dp_idx={dp_idx}); only the "
-            f"endpoint process (dp_rank==dp_idx, tp_rank==0) of the "
+            f"endpoint process (dp_rank==dp_idx, PCP rank 0, TP rank 0) of the "
             "connection does"
         ) from None
 
