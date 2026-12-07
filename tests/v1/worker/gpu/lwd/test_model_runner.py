@@ -14,6 +14,7 @@ from vllm.config import (
     VllmConfig,
     set_current_vllm_config,
 )
+from vllm.config.engram import model_has_engram_layers
 from vllm.config.model import ModelConfig
 from vllm.config.multimodal import MultiModalConfig
 from vllm.config.speculative import SpeculativeConfig
@@ -133,15 +134,33 @@ def test_lwd_v2_pcp_allows_a_multimodal_model_run_as_language_model(
     _validate_lwd_v2_config(config)
 
 
-def test_lwd_v2_pcp_rejects_engram_layers(tmp_path, monkeypatch) -> None:
-    config = VllmConfig(model_config=_model_config(tmp_path))
-    config.parallel_config.prefill_context_parallel_size = 2
-    monkeypatch.setattr(
-        lwd_model_runner_module, "model_has_engram_layers", lambda _config: True
+def test_lwd_v2_pcp_allows_engram_layers(tmp_path) -> None:
+    """V4.1 under PCP: the Ascend cloud hashes its rank-local rows and takes
+    the edge's prompt hashes per rank, so Engram layers are no longer a
+    reason to reject the configuration. Qwen4-Exp is the text-only model
+    `model_has_engram_layers` recognizes with the fewest config fields."""
+    config_cls = type(
+        "_TestEngramConfig", (PreTrainedConfig,), {"model_type": "qwen4_exp"}
     )
+    hf_config = config_cls(
+        architectures=["Qwen4ExpForCausalLM"],
+        hidden_size=2,
+        vocab_size=8,
+        num_hidden_layers=1,
+        num_attention_heads=1,
+        num_key_value_heads=1,
+        text_config={"num_hidden_layers": 1, "ple_layer_ids": [1], "eos_token_id": 2},
+    )
+    hf_config.save_pretrained(tmp_path)
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), enable_prompt_embeds=True, max_model_len=16
+        )
+    )
+    config.parallel_config.prefill_context_parallel_size = 2
+    assert model_has_engram_layers(config.model_config)
 
-    with pytest.raises(ValueError, match="with Engram layers is deferred"):
-        _validate_lwd_v2_config(config)
+    _validate_lwd_v2_config(config)
 
 
 def test_lwd_sample_collects_down_payload_on_the_pcp0_tp0_rank_only(

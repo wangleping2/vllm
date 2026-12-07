@@ -7,7 +7,6 @@ import numpy as np
 import torch
 
 from vllm.config import VllmConfig
-from vllm.config.engram import model_has_engram_layers
 from vllm.config.lwd import LwdConnectionId
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
@@ -83,8 +82,6 @@ def _validate_lwd_pcp_config(vllm_config: VllmConfig) -> None:
                 "deferred. Start a multimodal model with --language-model-only "
                 "to run it text-only"
             )
-    if model_has_engram_layers(model_config):
-        raise ValueError("[LWD] MRV2 PCP with Engram layers is deferred")
 
 
 class LwdCloudModelRunnerMixin(GPUModelRunner):

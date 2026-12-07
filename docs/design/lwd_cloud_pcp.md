@@ -8,7 +8,7 @@ Delivery unit D1 of the PCP/DCP feature and LWD support assessment implements th
 
 | Area | Status |
 | --- | --- |
-| Cloud models | DeepSeek-family text-only DSA (the hash-MoE V4 line). A multimodal model is accepted only with `--language-model-only`, which sets every per-prompt modality limit to 0. MM inputs and Engram (V4.1) with PCP are rejected at startup |
+| Cloud models | DeepSeek-family text-only DSA (the hash-MoE V4 line) and the Engram V4.1 line. A multimodal model is accepted only with `--language-model-only`, which sets every per-prompt modality limit to 0. MM inputs are rejected at startup |
 | Speculative decoding | standard MTP. DSpark with PCP is rejected at startup |
 | Parallel layout | PCP on the cloud DP only; PP, DCP and elastic EP stay rejected; prefix caching stays rejected (MR5) |
 | Data plane | `device` and `host` transports; the edge runs without PCP |
@@ -71,7 +71,7 @@ The endpoint is the DP's leader rank whatever the edge id. It used to rotate ove
 
 The launched PCP size itself is compared to the topology in `_lwd_initialize_model_parallel`, next to the existing TP check, where only launch configs arrive. vLLM derives draft execution configs from the launch config with `replace` (the Ascend replicated draft runs with PCP=1), and those derived configs run through `__post_init__` again; comparing the PCP size there would reject the MTP draft. A cloud started without `--prefill-context-parallel-size` on a PCP topology therefore fails when its workers build the groups, with a message naming the launched size and the topology's, instead of at config parse time.
 
-The MRV2 runner adds the scope of this version in `_validate_lwd_v2_config`: with PCP it rejects DSpark, MM inputs and Engram models. The MM rule keys on the launch flag, not on the architecture: a multimodal model started with `--language-model-only` cannot receive an MM input, so only its text path runs, and the cloud does not load the vision tower at all (the edge owns it). G2 (`[LWD] MRV2 PCP support is deferred`) is removed by that same change.
+The MRV2 runner adds the scope of this version in `_validate_lwd_v2_config`: with PCP it rejects DSpark and MM inputs. The MM rule keys on the launch flag, not on the architecture: a multimodal model started with `--language-model-only` cannot receive an MM input, so only its text path runs, and the cloud does not load the vision tower at all (the edge owns it). G2 (`[LWD] MRV2 PCP support is deferred`) is removed by that same change. The Engram rule that used to be here (`MRV2 PCP with Engram layers is deferred`) is lifted together with the Ascend Engram inputs below: the two land together, because the vllm gate alone would let a cloud hash the wrong rows without an error.
 
 ## Input chain: plan globally, scatter prompt rows
 
@@ -106,6 +106,7 @@ sequenceDiagram
 Two companions of the batch follow the same split:
 
 - **Hash routing context (Ascend, V4).** `LwdAscendCloudInputAssembler._prepare_hash_batch` assembles the expert ids and the prompt mask the edge routed for the window's rows. The window is global now, so the context is built in global rows and gathered with the same `local_gather_idx`; the token ids come from the rank-local `input_ids`, which is what the hash layers read. `LwdCloudBatchView.pcp_layout` carries the gather index and the local row count to the assembler.
+- **Engram inputs (Ascend, V4.1).** The edge's bucket indices of the window's prompt rows are written with `LwdEngramInputs.write_prompt_hashes` at the view's rows, global under PCP, and `plan_step` gathers this rank's rows with `pcp_layout` before the model reads them. Everything else the native hash gets stays in rank-local rows: the model input ids, the positions, the request offsets and the lookback window. A prompt row takes the edge's hash whatever its own history, and a decode row's history is the window plus the generated tokens, so the hash needs no row beyond the model's own; `LwdAscendCloudEngramModelState._engram_hash_batch` returns the local batch where the native state hands over the global one. Since the hash kernel indexes the window by the request's ordinal in the batch it hashes, the window holds `max_num_local_reqs` rows (two per prefill) under PCP.
 - **Draft inputs (MTP).** See below.
 
 `align_consumed` needs no change: it works on request-level `num_computed_tokens` from the scheduler output, and a cloud preemption rewind moves the global window, which is what the stage consumed.
@@ -132,7 +133,7 @@ The draft's inputs are the target's prompt embeddings shifted by one row, plus t
 - **Hash routing gate.** `LWD Hash routing requires DP=PCP=DCP=1` becomes `DP=DCP=1`.
 - **Embedding length.** The LWD model state embeds outside the forward context; it publishes the common padded length the way the native Ascend state does (`publish_embedding_num_tokens_padded`), so a model with PCP x TP vocabulary sharding exchanges the batch's rows rather than the whole static capacity.
 
-Engram hashes are written per batch row (`write_prompt_hashes`) and the Engram DP group of the device data plane has no PCP axis; both are why V4.1 with PCP is out of this version.
+The prompt tail lookup of the Engram path (`LwdEmbedLookup`) reduces its finding over the TP group and then over the PCP group: with the PCP x TP vocabulary sharding one TP group holds only part of the vocabulary, and an id found by none of its ranks would leave a window cell empty. What stays open for V4.1 is the Engram DP group of the device data plane, which has no PCP axis: every PCP rank of a TP position keeps its own copy of the host table, which costs memory and no correctness.
 
 ## Alternatives considered
 
@@ -145,11 +146,11 @@ Engram hashes are written per batch row (`write_prompt_hashes`) and the Engram D
 
 **PCP=1 is unchanged by construction**: the PCP groups are the previous singletons, the endpoint is `ranks[0]` as the single-edge case already produced, the PCP buffers are not allocated, `prepare_inputs_embeds` takes its previous branch, the sampling guard reduces to `TP rank 0`, the speculator finds no draft batch to follow, and the Ascend fan-out is the previous single TP broadcast.
 
-**Costs under PCP**: one more `max_num_tokens x hidden` buffer per cloud rank (`global_prompt_embeds`, PCP only) plus two small hash-context buffers on Ascend; a gather and a masked select of the local rows per step; the UP window delivered to every PCP rank; UP and DOWN handled by one rank per DP.
+**Costs under PCP**: one more `max_num_tokens x hidden` buffer per cloud rank (`global_prompt_embeds`, PCP only) plus two small hash-context buffers and one Engram hash buffer on Ascend; a gather and a masked select of the local rows per step, and one more small all-reduce per prompt tail lookup on Ascend; the UP window delivered to every PCP rank; UP and DOWN handled by one rank per DP.
 
 **Risks** (from the assessment): the mapping seams (window rows, gather index, hash context, draft overlay) fail silently as wrong numbers rather than errors, which is what the unit tests below pin and what the parity check on hardware has to confirm; host comm builds its PCP groups natively and is only covered by the endpoint and fan-out unit tests; multi-DP clouds with PCP rely on the position-built DP and EP groups.
 
-**Verification so far**: CPU unit tests with a real `PCPManager` partition (head/tail chunks, continued prefill, a decode row and graph padding in one batch; the two Ascend fan-out hops; the host endpoint rank; the hash context gather; the topology and group rules). Not run yet: anything that needs an NPU (HCCL broadcast over the PCP group, PCP x TP embedding exchange, MTP x PCP end to end, the PCP=1 regression on 910B/C) and multi-process runs of `_lwd_initialize_model_parallel`.
+**Verification so far**: CPU unit tests with a real `PCPManager` partition (head/tail chunks, continued prefill, a decode row and graph padding in one batch; the two Ascend fan-out hops; the host endpoint rank; the hash context gather; the Engram hash gather, rank-local hash inputs and tail lookup; the topology and group rules). Not run yet: anything that needs an NPU (HCCL broadcast over the PCP group, PCP x TP embedding exchange, MTP x PCP end to end, V4.1 with PCP end to end and its PCP=1 regression, the PCP=1 regression on 910B/C) and multi-process runs of `_lwd_initialize_model_parallel`.
 
 ## Rollout
 
@@ -160,4 +161,4 @@ vllm, in this order so that every commit but the last is a no-op at PCP=1 and th
 3. sampling guard and the MTP mixin;
 4. scope checks replacing G2.
 
-vllm-ascend, in any order after the vllm input chain is agreed: the host endpoint rank, the UP fan-out, the hash gate and context gather with the embedding length publication.
+vllm-ascend, in any order after the vllm input chain is agreed: the host endpoint rank, the UP fan-out, the hash gate and context gather with the embedding length publication. The Engram inputs (hash gather, rank-local hash rows, tail lookup over PCP) precede the lifting of vllm's Engram rule.
