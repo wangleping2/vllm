@@ -289,6 +289,69 @@ def test_every_edge_connection_lands_on_the_cloud_leader() -> None:
     )
 
 
+def test_two_edges_of_a_pcp_cloud_dp_both_land_on_its_leader() -> None:
+    """A second edge moves no connection to another rank of the DP's grid: the
+    runner collects the DOWN payload on (PCP 0, TP 0) only, and the UP windows
+    of both connections are fanned out from that same rank."""
+    spec = LwdParallelGroupsSpec.from_topology(
+        _topology(
+            "lwd_cluster",
+            [
+                _instance(0, [[0]], cloud=False, coordination=True),
+                _instance(1, [[1]], cloud=False, coordination=True),
+            ],
+            [_with_pcp(_instance(0, [[2, 3, 4, 5]], cloud=True, coordination=True), 2)],
+            [(0, 0), (1, 0)],
+        )
+    )
+
+    assert spec.tp_groups == ((0,), (1,), (2, 3), (4, 5))
+    assert spec.pcp_groups == ((0,), (1,), (2, 4), (3, 5))
+    assert spec.channel_endpoints == (
+        LwdChannelEndpoints(LwdConnectionId(0, 0, 0), 0, 2),
+        LwdChannelEndpoints(LwdConnectionId(1, 0, 0), 1, 2),
+    )
+    # The leader holds the cloud end of both channels; the other ranks of the
+    # DP hold none.
+    assert spec.channel_endpoints_of(2) == spec.channel_endpoints
+    assert spec.channel_endpoints_of(3) == ()
+    assert spec.channel_endpoints_of(4) == ()
+
+
+def test_full_mesh_with_pcp_on_every_cloud_keeps_one_grid_per_cloud_dp() -> None:
+    """Every cloud instance brings the [pcp, tp] grid of each of its DPs to the
+    shared world, and every connection ends on the leader of its own cloud DP."""
+    spec = LwdParallelGroupsSpec.from_topology(
+        _topology(
+            "lwd_cluster",
+            [
+                _instance(0, [[0]], cloud=False, coordination=True),
+                _instance(1, [[1]], cloud=False, coordination=True),
+            ],
+            [
+                _with_pcp(
+                    _instance(0, [[2, 3, 4, 5]], cloud=True, coordination=True), 2
+                ),
+                _with_pcp(
+                    _instance(1, [[6, 7, 8, 9]], cloud=True, coordination=True), 2
+                ),
+            ],
+            [(0, 0), (0, 1), (1, 0), (1, 1)],
+        )
+    )
+
+    assert spec.tp_groups == ((0,), (1,), (2, 3), (4, 5), (6, 7), (8, 9))
+    assert spec.pcp_groups == ((0,), (1,), (2, 4), (3, 5), (6, 8), (7, 9))
+    # Experts stay sharded within one cloud instance.
+    assert spec.ep_groups == ((0,), (1,), (2, 3, 4, 5), (6, 7, 8, 9))
+    assert spec.channel_endpoints == (
+        LwdChannelEndpoints(LwdConnectionId(0, 0, 0), 0, 2),
+        LwdChannelEndpoints(LwdConnectionId(0, 1, 0), 0, 6),
+        LwdChannelEndpoints(LwdConnectionId(1, 0, 0), 1, 2),
+        LwdChannelEndpoints(LwdConnectionId(1, 1, 0), 1, 6),
+    )
+
+
 def _pcp_device_config(
     role: str,
     *,
@@ -342,6 +405,42 @@ def test_tensor_parallel_size_counts_tp_ranks_per_pcp_rank() -> None:
         lwd_check_parallel_config(
             _pcp_device_config("cloud", topology_pcp=2, launch_tp=4)
         )
+
+
+def test_config_check_compares_a_cloud_launch_with_its_own_pcp_size() -> None:
+    """Two clouds may declare different PCP sizes; a launch is checked against
+    the grid of the cloud instance it starts, not against another one's."""
+    topology = _topology(
+        "lwd_cluster",
+        [_instance(0, [[0]], cloud=False, coordination=True)],
+        [
+            _with_pcp(_instance(0, [[1, 2, 3, 4]], cloud=True, coordination=True), 4),
+            _instance(1, [[5, 6]], cloud=True, coordination=True),
+        ],
+        [(0, 0), (0, 1)],
+    )
+
+    def launch(instance: int, pcp: int, tp: int) -> Any:
+        return SimpleNamespace(
+            lwd_config=LwdConfig.from_topology(
+                "device_topology.yaml", "cloud", instance, topology
+            ),
+            parallel_config=SimpleNamespace(
+                pipeline_parallel_size=1,
+                prefill_context_parallel_size=pcp,
+                decode_context_parallel_size=1,
+                enable_elastic_ep=False,
+                data_parallel_size=1,
+                tensor_parallel_size=tp,
+            ),
+            engram_config=None,
+            model_config=None,
+        )
+
+    lwd_check_parallel_config(launch(0, pcp=4, tp=1))
+    lwd_check_parallel_config(launch(1, pcp=1, tp=2))
+    with pytest.raises(ValueError, match="tensor parallel size 1 != 2 TP ranks per DP"):
+        lwd_check_parallel_config(launch(1, pcp=1, tp=1))
 
 
 @pytest.mark.parametrize(
