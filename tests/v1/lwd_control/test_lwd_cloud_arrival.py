@@ -86,6 +86,7 @@ def _request(
         num_output_tokens=0,
         num_preemptions=preemptions,
         block_hashes=[],
+        status=RequestStatus.FINISHED_STOPPED,
         skip_reading_prefix_cache=skip,
         lwd_resume_cap_tokens=floor,
         is_finished=lambda: False,
