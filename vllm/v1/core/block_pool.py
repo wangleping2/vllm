@@ -99,6 +99,10 @@ class BlockHashToBlockMap:
     def __len__(self) -> int:
         return len(self._cache)
 
+    def snapshot_keys(self) -> list[BlockHashWithGroupId]:
+        """Copy of the cached-hash keys, for an out-of-thread read replica."""
+        return list(self._cache)
+
     def clear(self) -> None:
         self._cache.clear()
         self._dup_ids.clear()
@@ -171,6 +175,12 @@ class BlockPool:
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
+        # LWD probe replica sink: ("insert" | "remove", key) on every cached
+        # hash change and ("reset", None) when the map is replaced. None keeps
+        # the pool's behaviour identical to upstream.
+        self.cached_block_hash_listener: (
+            Callable[[str, BlockHashWithGroupId | None], None] | None
+        ) = None
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -464,6 +474,7 @@ class BlockPool:
         kv_cache_group_id: int,
         block_size: int,
         replace_existing_hashes: bool = False,
+        preserve_existing_hashes: bool = False,
     ) -> BlockHashWithGroupId | None:
         """Register a partial prefix-cache entry for an existing block.
 
@@ -494,6 +505,15 @@ class BlockPool:
             replace_existing_hashes: Whether the block contents were replaced
                 and all existing cache entries must be removed before the new
                 entry is registered.
+            preserve_existing_hashes: Keep the block's existing keys when the
+                new entry covers a longer prefix than the primary hash. The
+                content under a partial key is append-only, so the shorter
+                keys stay valid: the old primary is moved to the extra set and
+                the new (longest) boundary becomes the primary, keeping
+                ``block_hash_num_tokens`` tracking the deepest registered
+                prefix (see ``KVCacheManager.estimate_cached_tokens``). Use
+                this for incremental multi-boundary registration where
+                superseding would drop boundaries registered by earlier calls.
 
         Returns:
             The hash key with group ID if a partial entry can be registered;
@@ -524,8 +544,17 @@ class BlockPool:
             and block.block_hash_num_tokens is not None
             and block.block_hash_num_tokens < num_hash_blocks * self.hash_block_size
         ):
-            removed_hashes = self._remove_cached_block_hashes(block)
-            self._emit_block_removed_events(removed_hashes)
+            if preserve_existing_hashes:
+                # Append-only content: the shorter keys stay valid. Move the
+                # current primary into the extra set and re-primary under the
+                # longest boundary instead of dropping every key.
+                self.cached_block_hashes_by_block.setdefault(block.block_id, set()).add(
+                    block.block_hash
+                )
+                block.reset_hash()
+            else:
+                removed_hashes = self._remove_cached_block_hashes(block)
+                self._emit_block_removed_events(removed_hashes)
         self._insert_block_hash(
             block_hash_with_group_id,
             block,
@@ -621,6 +650,10 @@ class BlockPool:
             ):
                 removed_hashes.append(block_hash)
         block.reset_hash()
+        listener = self.cached_block_hash_listener
+        if listener is not None:
+            for block_hash in removed_hashes:
+                listener("remove", block_hash)
         return removed_hashes
 
     def _emit_block_removed_events(
@@ -659,6 +692,9 @@ class BlockPool:
                 block_hash_with_group_id
             )
         self.cached_block_hash_to_block.insert(block_hash_with_group_id, block)
+        listener = self.cached_block_hash_listener
+        if listener is not None:
+            listener("insert", block_hash_with_group_id)
 
     def move_block_hashes(
         self,
@@ -881,6 +917,9 @@ class BlockPool:
         # new map created after the startup gc.freeze() would not be frozen.
         self.cached_block_hash_to_block.clear()
         self.cached_block_hashes_by_block.clear()
+        listener = self.cached_block_hash_listener
+        if listener is not None:
+            listener("reset", None)
         if self._reuse_watchers:
             self._notify_reuse(
                 [self.blocks[block_id] for block_id in list(self._reuse_watchers)]

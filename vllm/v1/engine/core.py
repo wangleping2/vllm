@@ -38,6 +38,7 @@ from vllm.exceptions import VLLMValidationError
 from vllm.logger import configure_logging, init_logger
 from vllm.logging_utils.dump_input import dump_engine_exception
 from vllm.lora.request import LoRARequest
+from vllm.lwd_log_file import configure_lwd_log_file
 from vllm.multimodal.cache import (
     MultiModalCacheMissError,
     engine_receiver_cache_from_config,
@@ -1341,6 +1342,8 @@ class EngineCoreProc(EngineCore):
         log_stats: bool,
         client_handshake_address: str | None = None,
         tensor_queue: Queue | None = None,
+        cloud_control_command_queue: Any | None = None,
+        cloud_control_event_queue: Any | None = None,
         *,
         engine_index: int = 0,
     ):
@@ -1355,6 +1358,8 @@ class EngineCoreProc(EngineCore):
         )
 
         self.engine_index = engine_index
+        self.cloud_control_command_queue = cloud_control_command_queue
+        self.cloud_control_event_queue = cloud_control_event_queue
         identity = self.engine_index.to_bytes(length=2, byteorder="little")
         self.engines_running = False
         self.shutdown_state = EngineShutdownState.RUNNING
@@ -1637,6 +1642,7 @@ class EngineCoreProc(EngineCore):
         vllm_config: VllmConfig = kwargs["vllm_config"]
         if logging_config := getattr(vllm_config, "logging_config", None):
             configure_logging(logging_config)
+        configure_lwd_log_file(vllm_config.lwd_config, process_kind="engine_core")
 
         # Ensure we can serialize transformer config after spawning
         maybe_register_config_serialize_by_value()
@@ -1716,8 +1722,66 @@ class EngineCoreProc(EngineCore):
             signal.signal(signal.SIGINT, signal_handler)
 
             parallel_config.data_parallel_index = dp_rank
-            if data_parallel and vllm_config.model_config.is_moe:
-                # Set data parallel rank for this engine process.
+            lwd = vllm_config.lwd_config
+            if lwd is not None:
+                # LWD cloud engines are one per DP rank regardless of MoE:
+                # a MoE cloud keeps the native DP semantics (wave state
+                # machine, dummy batches, DP collectives) on the DP engine
+                # base; non-MoE engines stay independent. The edge runs one
+                # process for all its DP connections.
+                #
+                # The DP layout is checked here because this is the last point
+                # that still sees the launch value: an independent non-MoE DP
+                # engine resets `data_parallel_size` to 1 below, and derived
+                # configs are rebuilt from the reset object afterwards. The
+                # rule is the same for the host and device data planes.
+                lwd_dp_size = parallel_config.data_parallel_size
+                lwd_dp_count = len(lwd.instance.dp)
+                if lwd.role == "edge" and lwd_dp_size > 1:
+                    raise ValueError(
+                        "[LWD] one edge process serves every DP "
+                        "connection; start the edge with data parallel "
+                        f"size 1, got {lwd_dp_size}"
+                    )
+                if lwd.role == "cloud" and lwd_dp_size != lwd_dp_count:
+                    raise ValueError(
+                        "[LWD] one cloud engine runs per DP: this topology "
+                        f"declares {lwd_dp_count} cloud DPs, start the cloud "
+                        f"with data parallel size {lwd_dp_count}, got "
+                        f"{lwd_dp_size}"
+                    )
+                if lwd.role == "edge":
+                    from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_engine import (  # noqa: E501
+                        LwdEdgeEngineCore,
+                    )
+
+                    engine_core = LwdEdgeEngineCore(
+                        *args, engine_index=dp_rank, lwd_dp_size=lwd_dp_size, **kwargs
+                    )
+                elif (
+                    lwd.role == "cloud"
+                    and vllm_config.model_config.is_moe
+                    and (lwd_dp_size > 1)
+                ):
+                    from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_engine import (  # noqa: E501
+                        LwdCloudDPEngineCore,
+                    )
+
+                    parallel_config.data_parallel_rank = dp_rank
+                    engine_core = LwdCloudDPEngineCore(
+                        *args, lwd_dp_size=lwd_dp_size, **kwargs
+                    )
+                else:
+                    from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_engine import (  # noqa: E501
+                        LwdCloudEngineCore,
+                    )
+
+                    parallel_config.reconfigure_for_independent_dp_rank()
+                    engine_core = LwdCloudEngineCore(
+                        *args, engine_index=dp_rank, lwd_dp_size=lwd_dp_size, **kwargs
+                    )
+            elif vllm_config.model_config.is_moe and data_parallel:
+                # Native MoE DP: set data parallel rank for this engine process.
                 parallel_config.data_parallel_rank = dp_rank
                 engine_core = DPEngineCoreProc(*args, **kwargs)
             else:
@@ -1725,7 +1789,7 @@ class EngineCoreProc(EngineCore):
                 # Note that parallel_config.data_parallel_index will still reflect
                 # the original DP rank.
                 parallel_config.reconfigure_for_independent_dp_rank()
-                engine_core = EngineCoreProc(*args, engine_index=dp_rank, **kwargs)
+                engine_core = EngineCoreProc(*args, **kwargs)
 
             assert engine_core is not None
 
@@ -2399,6 +2463,11 @@ class EngineCoreProc(EngineCore):
         self, request: EngineCoreRequest, error: VLLMValidationError
     ) -> None:
         logger.info("Request %s failed validation: %s", request.request_id, error)
+        self._send_request_validation_error(request, error)
+
+    def _send_request_validation_error(
+        self, request: EngineCoreRequest, error: VLLMValidationError
+    ) -> None:
         self._send_finish_outputs_to_client(
             [request.request_id],
             request.client_index,
@@ -2567,6 +2636,8 @@ class DPEngineCoreProc(EngineCoreProc):
         log_stats: bool,
         client_handshake_address: str | None = None,
         tensor_queue: Queue | None = None,
+        cloud_control_command_queue: Any | None = None,
+        cloud_control_event_queue: Any | None = None,
     ):
         assert vllm_config.model_config.is_moe, (
             "DPEngineCoreProc should only be used for MoE models"
@@ -2604,6 +2675,8 @@ class DPEngineCoreProc(EngineCoreProc):
             client_handshake_address,
             engine_index=dp_rank,
             tensor_queue=tensor_queue,
+            cloud_control_command_queue=cloud_control_command_queue,
+            cloud_control_event_queue=cloud_control_event_queue,
         )
 
     def _init_data_parallel(self, vllm_config: VllmConfig):

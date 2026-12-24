@@ -954,6 +954,8 @@ class ModelConfig:
         from vllm.multimodal import MULTIMODAL_REGISTRY
 
         mm_config = self.get_multimodal_config()
+        if mm_config.mm_encoder_remote:
+            return False
         try:
             info = MULTIMODAL_REGISTRY.get_processing_info(self)
         except ValueError:
@@ -1006,6 +1008,7 @@ class ModelConfig:
                 mm_config.language_model_only,
                 tuple(limits_per_prompt.items()),
                 mm_config.enable_mm_embeds,
+                mm_config.mm_encoder_remote,
             )
 
         cache_key = (self.is_multimodal_model, self.runner_type, mm_cache_key)

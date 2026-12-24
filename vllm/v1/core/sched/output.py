@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import enum
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import TYPE_CHECKING
 
+from vllm.config.lwd import LwdConnectionId
 from vllm.multimodal.utils import strip_covered_mm_data
 from vllm.utils.gc_utils import untrack_long_lists
 
@@ -37,6 +39,70 @@ else:
     Request = object
 
 
+class LwdBatchType(enum.Enum):
+    LWD_EMBED = "lwd_embed"  # prefill send: token_ids -> embeddings
+    LWD_UNEMBED = "lwd_unembed"  # token recovery: batched hidden + top_id_ths -> tokens
+
+
+@dataclass
+class LwdEmbedBatch:
+    """LWD prefill_only mode edge execute batch"""
+
+    req_ids: list[str] = field(default_factory=list)
+    token_ids: list[list[int]] = field(default_factory=list)
+    # Multimodal fields are per-request (aligned with req_ids): a mixed
+    # pdmix batch can interleave text-only and image requests, so a
+    # batch-level flag is not enough.
+    # - prompt_offsets[i]: start of request i's chunk within its prompt
+    #   (edge-side mm row-slicing window; same origin as the scheduling
+    #   offset);
+    # - has_mrope[i]: whether request i carries mrope rows (the edge
+    #   computes positions only for MM requests at admission);
+    # - mrope_positions[i]: legacy per-chunk bytes; the current path leaves
+    #   them empty and carries full-prompt positions in NewRequestData.
+    prompt_offsets: list[int] = field(default_factory=list)
+    has_mrope: list[bool] = field(default_factory=list)
+    mrope_positions: list[bytes] = field(default_factory=list)
+    connection_id: LwdConnectionId = LwdConnectionId(0, 0, 0)
+    """Full edge -> cloud DP connection; the worker selects its UP channel."""
+    aborted_req_ids: list[str] = field(default_factory=list)
+    is_refill: bool = False
+    lwd_prefix_nonce: int = 0
+
+
+@dataclass
+class LwdUnembedBatch:
+    """LWD prefill_only mode edge token-recovery batch (spec-decode aware)."""
+
+    req_ids: list[str] = field(default_factory=list)
+    num_accept_tokens: list[int] = field(
+        default_factory=list
+    )  # per request: accepted count (<= K)
+    recv_num_elements: int = (
+        0  # total DOWN hidden elements for the whole batch = rows_total * hidden_size
+    )
+    out_token_idxs: list[list[int]] = field(
+        default_factory=list
+    )  # per request: generation ordinal of each token (order-preserving emit)
+    # Per request: rank of the received Nth most probable token
+    # (position in the descending logits order).
+    top_id_ths: list[list[int]] = field(default_factory=list)
+    token_ids: list[list[int]] = field(
+        default_factory=list
+    )  # diagnostic bypass: per-request accepted token ids from cloud (skip-sample mode)
+    connection_id: LwdConnectionId = LwdConnectionId(0, 0, 0)
+    """Full edge -> cloud DP connection; the worker selects its DOWN channel."""
+
+
+@dataclass
+class LwdBatch:
+    """LWD prefill_only mode batch dispatched by the scheduler."""
+
+    batch_type: LwdBatchType
+    seqno: int  # every batch has a unique seqno, increasing by 1 on every dispatch.
+    batch_meta: LwdEmbedBatch | LwdUnembedBatch | None
+
+
 @dataclass
 class NewRequestData:
     req_id: str
@@ -51,6 +117,12 @@ class NewRequestData:
     prefill_token_ids: list[int]
     prompt_embeds: "torch.Tensor | None" = None
     prompt_is_token_ids: list[bool] | None = None
+    lwd_mrope_positions: bytes = b""
+    lwd_image_placeholder_spans: list[int] = field(default_factory=list)
+    """Flattened `(start, length, token_id)` runs of image placeholder ids in
+    the whole prompt; the cloud rebuilds the ids its image routing reads.
+    Empty for text-only prompts and models without them."""
+
     # DeepSeek-V4.1 only: SWA bounded replay; see Request.replay_start.
     replay_start: int = 0
 
@@ -77,6 +149,10 @@ class NewRequestData:
             lora_request=request.lora_request,
             prompt_embeds=request.prompt_embeds,
             prompt_is_token_ids=request.prompt_is_token_ids,
+            lwd_mrope_positions=getattr(request, "lwd_mrope_positions", b""),
+            lwd_image_placeholder_spans=getattr(
+                request, "lwd_image_placeholder_spans", []
+            ),
             prefill_token_ids=prefill_token_ids,
             replay_start=request.replay_start,
         )
@@ -301,6 +377,9 @@ class SchedulerOutput:
     # Number of spec tokens to schedule for the next step.
     num_spec_tokens_to_schedule: int = 0
 
+    # LWD batch metadata dispatch to the worker.
+    lwd_batch: LwdBatch | None = None
+
     # Whether no scheduled request can use the drafts proposed after this step
     # (non-final prefill chunks, or requests sure to reach max_tokens), so the
     # drafter can skip proposing them.
@@ -317,6 +396,7 @@ class SchedulerOutput:
             scheduled_encoder_inputs={},
             finished_req_ids=set(),
             free_encoder_mm_hashes=[],
+            lwd_batch=None,
         )
 
 

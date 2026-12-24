@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 from types import SimpleNamespace
 from typing import Any
 
@@ -8,6 +9,8 @@ import pytest
 
 from vllm.config import AuxOutputConfig, VllmConfig
 from vllm.config.kv_transfer import KVRole, KVTransferConfig
+from vllm.config.lwd import LwdConfig, LwdTopology
+from vllm.config.model import ModelConfig
 from vllm.config.utils import hash_config
 from vllm.engine.arg_utils import EngineArgs
 
@@ -27,8 +30,10 @@ def _config(
     attention_chunk_size: int | None = None,
     enable_prefix_caching: bool = True,
     adaptive_verification: bool = False,
+    lwd: bool = False,
 ):
     return SimpleNamespace(
+        lwd_config=SimpleNamespace(role="cloud") if lwd else None,
         model_config=SimpleNamespace(
             runner_type=runner_type,
             is_moe=is_moe,
@@ -95,6 +100,7 @@ def test_legacy_routed_experts_flag_updates_aux_output_config():
         ({"pp": 2}, "pipeline parallelism"),
         ({"dcp": 2}, "context parallelism"),
         ({"pcp": 2}, "context parallelism"),
+        ({"lwd": True}, "not supported with LWD"),
     ],
 )
 def test_aux_output_connector_rejects_unsupported_configuration(kwargs, error):
@@ -155,3 +161,72 @@ def test_aux_output_guards_are_inactive_when_capture_is_disabled():
     config.aux_output_config = AuxOutputConfig()
 
     config._verify_aux_output_compatibility()
+
+
+def _lwd_config(role: str) -> LwdConfig:
+    topology = LwdTopology.from_dict(
+        {
+            "deployment": {
+                "scene": "edge_share",
+                "edges_num": 1,
+                "clouds_num": 1,
+                "data_plane_comm": "host",
+            },
+            "feature_ctrl": {"enable_early_recv": False},
+            "edges": [{"id": 0, "dp": [{"dp_idx": 0, "addr": "10.0.0.1"}]}],
+            "clouds": [
+                {
+                    "id": 0,
+                    "dp": [
+                        {
+                            "dp_idx": 0,
+                            "addr": "10.0.0.2",
+                            "ctrl_port": 5550,
+                            "data_port": 5560,
+                        }
+                    ],
+                }
+            ],
+            "instance_links": [{"edge": 0, "cloud": 0}],
+        }
+    )
+    return LwdConfig.from_topology("test.yaml", role, 0, topology)
+
+
+def _moe_model_config(tmp_path) -> ModelConfig:
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "architectures": ["MixtralForCausalLM"],
+                "model_type": "mixtral",
+                "num_local_experts": 8,
+                "num_experts_per_tok": 2,
+                "hidden_size": 8,
+                "intermediate_size": 16,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 1,
+                "num_key_value_heads": 1,
+                "vocab_size": 32,
+                "max_position_embeddings": 64,
+            }
+        )
+    )
+    return ModelConfig(model=str(tmp_path), max_model_len=32)
+
+
+@pytest.mark.parametrize("role", ["edge", "cloud"])
+def test_aux_output_connector_rejects_lwd(role: str, tmp_path) -> None:
+    """A full VllmConfig resolves lwd_config before the compatibility checks."""
+    model_config = _moe_model_config(tmp_path)
+    assert model_config.is_moe
+
+    with pytest.raises(ValueError, match="not supported with LWD"):
+        VllmConfig(
+            model_config=model_config,
+            lwd_config=_lwd_config(role),
+            aux_output_config=AuxOutputConfig(enable_return_routed_experts=True),
+        )
+
+    config = VllmConfig(model_config=model_config, lwd_config=_lwd_config(role))
+    assert not config.aux_output_config.enabled

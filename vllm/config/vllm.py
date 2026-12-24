@@ -21,6 +21,7 @@ from pydantic import ConfigDict, Field, model_validator
 
 import vllm.envs as envs
 from vllm.logger import enable_trace_function_call, init_logger
+from vllm.lwd_logger import lwd_file_logger
 from vllm.platforms import current_platform
 from vllm.transformers_utils.runai_utils import is_runai_obj_uri
 from vllm.utils import random_uuid
@@ -49,6 +50,11 @@ from .kv_transfer import KVTransferConfig, hisparse_host_pool_gib
 from .load import LoadConfig
 from .logging import LoggingConfig
 from .lora import LoRAConfig
+from .lwd import (
+    LwdConfig,
+    log_lwd_config,
+    resolve_lwd_config,
+)
 from .mamba import MambaBackendEnum, MambaConfig
 from .model import ModelConfig
 from .observability import ObservabilityConfig
@@ -459,6 +465,8 @@ class VllmConfig:
     """Additional config for specified platform. Different platforms may
     support different configs. Make sure the configs are valid for the platform
     you are using. Contents must be hashable."""
+    lwd_config: LwdConfig | None = None
+    """Parsed LWD topology, coordination and API metadata; does not enable execution."""
     instance_id: str = ""
     """The ID of the vLLM instance."""
     optimization_level: OptimizationLevel = OptimizationLevel.O2
@@ -1132,6 +1140,13 @@ class VllmConfig:
                 "--enable-return-routed-experts is incompatible with "
                 "context parallelism (DCP/PCP > 1)."
             )
+        if self.lwd_config is not None:
+            # LWD fixes a request's prefix hit when the edge announces it, and
+            # the edge then stages prompt embeddings from that hit. Nothing
+            # can bound the hit to the prefix whose routed experts are stored.
+            raise ValueError(
+                "--enable-return-routed-experts is not supported with LWD."
+            )
 
         kv_transfer_config = self.kv_transfer_config
         if kv_transfer_config is not None:
@@ -1447,6 +1462,22 @@ class VllmConfig:
         # To give each torch profile run a unique instance name.
         self.instance_id = f"{time.time_ns()}"
 
+        # EngineArgs supplies a complete snapshot; direct callers can use raw input.
+        if (
+            isinstance(self.additional_config, dict)
+            and "lwd_config" in self.additional_config
+            and self.lwd_config is None
+        ):
+            self.lwd_config = resolve_lwd_config(self.additional_config)
+        if self.lwd_config is not None:
+            log_lwd_config(lwd_file_logger, self.lwd_config)
+            if self.lwd_config.role == "cloud":
+                # Cloud-side structured output compiles grammars and therefore
+                # needs the tokenizer even though prompt rendering stays on edge.
+                self.model_config.skip_tokenizer_init = False
+                if self.model_config.multimodal_config is not None:
+                    self.model_config.multimodal_config.skip_mm_profiling = True
+                    self.model_config.multimodal_config.mm_encoder_remote = True
         if self.model_config is not None and self.model_config.is_submodel_config:
             # Derived view: the parent config was already validated. The code below
             # would check the view's architecture against the parent's deployment
@@ -1484,6 +1515,27 @@ class VllmConfig:
         # Models may have supplied their own DCP defaults above; anything still
         # unset falls back to the stock ones.
         self.parallel_config.set_dcp_defaults()
+        if self.lwd_config is not None:
+            from vllm.distributed.lwd import lwd_check_parallel_config
+
+            lwd_check_parallel_config(self)
+            # Host comm swaps the pool-backed LWD uniproc variant in for
+            # engines that would run native UniProcExecutor (world_size==1,
+            # e.g. the tp=1 edge): the LWD edge's host-blocking comm waits
+            # must overlap the engine thread's scheduling. The tp>1 cloud
+            # keeps its multiproc workers either way; device comm and
+            # non-LWD engines keep the native executor untouched.
+            if (
+                self.lwd_config.topology.is_host_comm
+                and self.parallel_config.distributed_executor_backend == "uni"
+            ):
+                from vllm.v1.lwd_control.control_scheduler.lwd_uniproc_executor import (
+                    LwdHostUniProcExecutor,
+                )
+
+                self.parallel_config.distributed_executor_backend = (
+                    LwdHostUniProcExecutor
+                )
 
         if self.model_config is not None:
             # Normalize EPLB num_redundant_experts before verification.

@@ -27,6 +27,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.config import VllmConfig
+from vllm.config.lwd import LwdConnectionId
 from vllm.distributed import destroy_distributed_environment, destroy_model_parallel
 from vllm.distributed.device_communicators.shm_broadcast import Handle, MessageQueue
 from vllm.distributed.ec_transfer.ec_connector.utils import ECOutputAggregator
@@ -43,6 +44,7 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.envs import enable_envs_cache
 from vllm.logger import configure_logging, init_logger
+from vllm.lwd_log_file import configure_lwd_log_file
 from vllm.platforms import current_platform
 from vllm.tracing import instrument, maybe_init_worker_tracer
 from vllm.utils import numa_utils
@@ -998,6 +1000,7 @@ class WorkerProc:
         This runs a background process"""
         if logging_config := getattr(kwargs["vllm_config"], "logging_config", None):
             configure_logging(logging_config)
+        configure_lwd_log_file(kwargs["vllm_config"].lwd_config, process_kind="worker")
 
         # Signal handler used for graceful termination.
         # SystemExit exception is only raised once to allow this and worker
@@ -1132,6 +1135,20 @@ class WorkerProc:
         worker_response_mq. If the output is an Exception, it is
         converted to a FAILURE response.
         """
+        inner: Any = (
+            output.get_model_runner_output()
+            if isinstance(output, AsyncModelRunnerOutput)
+            else output
+        )
+        ready_events = getattr(inner, "lwd_meta_ready_events", None)
+        if ready_events is not None:
+            delattr(inner, "lwd_meta_ready_events")
+        carriers = getattr(inner, "lwd_down_carriers", None)
+        if carriers:
+            inner.lwd_down_carriers = self._lwd_harvest_connection_carriers(
+                carriers, ready_events
+            )
+
         if isinstance(output, AsyncModelRunnerOutput):
             try:
                 output = output.get_output()
@@ -1157,6 +1174,94 @@ class WorkerProc:
             result = (WorkerProc.ResponseStatus.SUCCESS, output)
         if (response_mq := self.worker_response_mq) is not None:
             response_mq.enqueue(result)
+
+    def _lwd_harvest_connection_carriers(
+        self, carriers: Any, ready_events: Any
+    ) -> list:
+        """Harvest all device-side DOWN carriers behind one host synchronization.
+
+        Each connection keeps its own ready event and pinned buffer. D2H copies
+        are submitted sequentially on one harvest stream, and the final event
+        covers every copy in this output generation.
+        """
+        harvested: list[Any] = []
+        copies: list[tuple] = []
+        for carrier in carriers:
+            if len(carrier) != 6:
+                harvested.append(carrier)
+                continue
+            meta_dev, seg_lens_host, req_ids, hidden_numel, seqno, connection = carrier
+            ready_event = ready_events.get(connection) if ready_events else None
+            if ready_event is None:
+                raise RuntimeError("LWD DOWN carrier is missing its ready event")
+            n_dev = meta_dev.numel()
+            n_seg = len(seg_lens_host) if seg_lens_host is not None else 0
+            n_meta = n_dev + n_seg
+            buffers: dict[LwdConnectionId, torch.Tensor] | None = getattr(
+                self, "_lwd_harvest_pinned_by_connection", None
+            )
+            if buffers is None:
+                self._lwd_harvest_pinned_by_connection: dict[
+                    LwdConnectionId, torch.Tensor
+                ] = {}
+                buffers = self._lwd_harvest_pinned_by_connection
+            buf = buffers.get(connection)
+            if buf is None or buf.numel() < n_meta:
+                buf = buffers[connection] = torch.empty(
+                    max(n_meta, 4096), dtype=torch.int32, pin_memory=True
+                )
+            copies.append(
+                (
+                    len(harvested),
+                    buf,
+                    meta_dev,
+                    seg_lens_host,
+                    req_ids,
+                    hidden_numel,
+                    seqno,
+                    connection,
+                    ready_event,
+                )
+            )
+            harvested.append(None)
+        if not copies:
+            return harvested
+
+        stream = getattr(self, "_lwd_harvest_stream", None)
+        if stream is None:
+            stream = self._lwd_harvest_stream = torch.npu.Stream()
+        with torch.npu.stream(stream):
+            for _, buf, meta_dev, _, _, _, _, _, ready_event in copies:
+                stream.wait_event(ready_event)
+                buf[: meta_dev.numel()].copy_(meta_dev, non_blocking=True)
+            done = torch.npu.Event()
+            done.record()
+        done.synchronize()
+
+        for (
+            output_index,
+            buf,
+            meta_dev,
+            seg_lens_host,
+            req_ids,
+            hidden_numel,
+            seqno,
+            connection,
+            _,
+        ) in copies:
+            n_dev = meta_dev.numel()
+            n_seg = len(seg_lens_host) if seg_lens_host is not None else 0
+            n_meta = n_dev + n_seg
+            if n_seg:
+                buf.numpy()[n_dev:n_meta] = seg_lens_host
+            harvested[output_index] = (
+                buf[:n_meta],
+                req_ids,
+                hidden_numel,
+                seqno,
+                connection,
+            )
+        return harvested
 
     def handle_output(self, output: Any):
         """Handles output from the worker. If async scheduling is enabled,

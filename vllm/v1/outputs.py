@@ -308,6 +308,9 @@ class ModelRunnerOutput:
     # ``None`` when ``return_sampling_mask`` is off.
     sampling_masks: SamplingMaskLists | None = None
 
+    # Per-connection contiguous UP send-completion watermarks.
+    lwd_up_send_watermarks: dict[object, int] = field(default_factory=dict)
+
     @staticmethod
     def with_kv_conn_output_only(
         kv_connector_output: KVConnectorOutput | None,
@@ -350,6 +353,12 @@ class ModelRunnerOutput:
 
 # ModelRunnerOutput wrapper for async scheduling.
 class AsyncModelRunnerOutput(ABC):
+    model_runner_output: ModelRunnerOutput
+
+    def get_model_runner_output(self) -> ModelRunnerOutput:
+        """Return the inner output without waiting for asynchronous copies."""
+        return self.model_runner_output
+
     @abstractmethod
     def get_output(self) -> ModelRunnerOutput:
         """Get the ModelRunnerOutput for this async output.

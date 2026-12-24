@@ -1,0 +1,396 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Rank groups of the HCCL world shared by the LWD edge and cloud instances.
+
+Design: docs/design/lwd_data_plane.md.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from vllm.config.engram import model_has_engram_layers
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.config.lwd import LwdConnectionId, LwdTopology
+    from vllm.config.lwd.topology import LwdDP
+
+LwdRankGroup = tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class LwdChannelEndpoints:
+    """Global ranks that hold the data-plane channels of one DP connection."""
+
+    connection_id: LwdConnectionId
+    edge_rank: int
+    cloud_rank: int
+
+
+@dataclass(frozen=True)
+class LwdParallelGroupsSpec:
+    """Rank groups that every process of the shared world builds.
+
+    Each edge instance and each cloud DP runs like a centralized pp=1
+    deployment on its own ranks: its TP group is its rank allocation and the
+    PP, DCP and PCP groups are singletons. A cloud DP that runs prefill
+    context parallelism lists its ranks as a `[pcp, tp]` grid instead: each
+    PCP rank has a TP group of its own (a row of the grid) and the PCP groups
+    join the ranks at one TP position (a column), as natively. A cloud
+    instance with several DPs is the native multi-DP layout: its DP groups
+    hold the co-located ranks of every DP (MoE engines run their DP
+    collectives there) and its EP groups span every cloud rank (experts
+    sharded dp x tp, as natively). Each DP connection adds one edge-cloud rank
+    pair for the data-plane channels; in a one-edge lwd_cluster topology the
+    edge process serves every connection, so its endpoint rank holds several
+    channel pairs.
+
+    Built by `from_topology`; every process derives the same spec from the
+    same topology, so group creation (a world collective) runs in the same
+    order everywhere.
+    """
+
+    world_size: int
+    tp_groups: tuple[LwdRankGroup, ...]
+    """One group per edge instance and per (cloud DP, PCP rank), by first rank."""
+    pcp_groups: tuple[LwdRankGroup, ...]
+    """One group per (cloud DP, TP position), holding that position's rank of
+    every PCP rank in PCP order. Singletons for edge ranks and for cloud DPs
+    that run without PCP."""
+    dp_groups: tuple[LwdRankGroup, ...]
+    """One group per co-located cloud rank across the DPs of its instance;
+    singletons when every instance has one DP. Used by MoE engines only."""
+    engram_dp_groups: tuple[LwdRankGroup, ...]
+    """One group per TP position and host, joining the DP replicas and the PCP
+    ranks of that position placed on that host: they hold the same shard of
+    the Engram table.
+
+    An Engram table is held by the ranks of one host that share a TP position,
+    which map one copy of the same shard instead of one each. Ranks on
+    different hosts cannot share memory, so they fall in different groups;
+    with one rank per host and position every group is a singleton and each
+    rank holds a table of its own."""
+    ep_groups: tuple[LwdRankGroup, ...]
+    """Expert-parallel groups: one per edge instance, one per cloud instance
+    spanning all its DPs' ranks. Equals tp_groups at one DP per instance."""
+    channel_endpoints: tuple[LwdChannelEndpoints, ...]
+    """One pair per DP connection, by (edge rank, cloud rank)."""
+
+    @classmethod
+    def from_topology(cls, topology: LwdTopology) -> LwdParallelGroupsSpec:
+        """Derive the groups, or raise before any process creates one.
+
+        Raises:
+            ValueError: Allocations of distinct instances or DPs overlap, or
+                the ranks of a DP do not form a `[pcp, tp]` grid.
+
+        """
+        scene = topology.deployment.scene
+        # 1. One allocation per edge instance (its DPs share its ranks: one
+        # process serves them all) and one per cloud DP (one engine each).
+        # edge_share has several logical frontend IDs but exactly one edge
+        # engine/allocation. Only that engine joins the shared world; its
+        # attach-only API processes do not create parallel groups.
+        edge_instances = topology.edges[:1] if scene == "edge_share" else topology.edges
+        edge_allocations = [edge.dp[0].ranks for edge in edge_instances]
+        cloud_allocations = [dp.ranks for cloud in topology.clouds for dp in cloud.dp]
+        seen: set[int] = set()
+        for allocation in (*edge_allocations, *cloud_allocations):
+            if seen.intersection(allocation):
+                raise ValueError(
+                    "[LWD] separate allocations require distinct ranks; "
+                    f"overlapping ranks {sorted(seen.intersection(allocation))}"
+                )
+            seen.update(allocation)
+        # 2. The endpoint of each side is the first rank of its instance. The
+        # V2 runner collects the DOWN payload on the cloud instance's
+        # (PCP 0, TP 0) rank and the worker sends it from the endpoint, so
+        # the two must be the same rank; the endpoint then broadcasts what it
+        # receives within the DP's TP and PCP groups. In a one-edge
+        # lwd_cluster the edge process serves every DP connection, so its
+        # endpoint rank holds several channels by design.
+        connections = [
+            connection
+            for edge in topology.edges
+            for connection in topology.connections("edge", edge.id)
+        ]
+        channel_endpoints = sorted(
+            (
+                LwdChannelEndpoints(
+                    connection.connection_id,
+                    connection.edge.ranks[0],
+                    connection.cloud_leader_rank,
+                )
+                for connection in connections
+            ),
+            key=lambda endpoints: (endpoints.edge_rank, endpoints.cloud_rank),
+        )
+        # 3. Co-located DP groups: one per cloud-instance position, holding
+        # that position's rank of every DP of the instance (all DPs split
+        # the instance ranks equally); edge ranks are singletons.
+        dp_groups: list[LwdRankGroup] = [
+            (rank,) for edge in edge_instances for rank in edge.dp[0].ranks
+        ]
+        dp_groups += [
+            tuple(dp.ranks[position] for dp in cloud.dp)
+            for cloud in topology.clouds
+            for position in range(len(cloud.dp[0].ranks))
+        ]
+        # 3b. Engram groups are host-local: the DP replicas and the PCP ranks
+        # of one TP position hold the same table shard, and only co-located
+        # ranks can map one copy of it instead of one each.
+        engram_dp_groups: list[LwdRankGroup] = [
+            (rank,) for edge in edge_instances for rank in edge.dp[0].ranks
+        ]
+        for cloud in topology.clouds:
+            engram_dp_groups += _lwd_host_local_groups(
+                cloud.dp, cloud.prefill_context_parallel_size
+            )
+        # 4. EP groups: experts sharded dp x tp over each cloud instance, as
+        # natively; the edge holds no experts but joins a group so every
+        # rank is covered.
+        ep_groups: list[LwdRankGroup] = [edge.dp[0].ranks for edge in edge_instances]
+        ep_groups += [
+            tuple(rank for dp in cloud.dp for rank in dp.ranks)
+            for cloud in topology.clouds
+        ]
+        # 5. The ranks of a cloud DP form a [pcp, tp] grid: each PCP rank's
+        # row is a TP group and each TP position's column is a PCP group.
+        # Sorted groups make every process create them in the same order.
+        world_size = topology.deployment.hccl_world_size
+        if world_size is None:
+            raise ValueError(
+                "[LWD] hccl_world_size is required for the device data plane"
+            )
+        tp_groups: list[LwdRankGroup] = [*edge_allocations]
+        pcp_groups: list[LwdRankGroup] = [
+            (rank,) for edge in edge_instances for rank in edge.dp[0].ranks
+        ]
+        for cloud in topology.clouds:
+            for dp in cloud.dp:
+                rows = _lwd_rank_grid(dp.ranks, cloud.prefill_context_parallel_size)
+                tp_groups.extend(rows)
+                pcp_groups.extend(zip(*rows))
+        return cls(
+            world_size=world_size,
+            tp_groups=tuple(sorted(tp_groups)),
+            pcp_groups=tuple(sorted(pcp_groups)),
+            dp_groups=tuple(dp_groups),
+            engram_dp_groups=tuple(engram_dp_groups),
+            ep_groups=tuple(ep_groups),
+            channel_endpoints=tuple(channel_endpoints),
+        )
+
+    @property
+    def singleton_groups(self) -> tuple[LwdRankGroup, ...]:
+        return tuple((rank,) for rank in range(self.world_size))
+
+    def tp_group_of(self, rank: int) -> LwdRankGroup:
+        for group in self.tp_groups:
+            if rank in group:
+                return group
+        raise ValueError(f"[LWD] rank {rank} is not in [0, {self.world_size})")
+
+    def pcp_group_of(self, rank: int) -> LwdRankGroup:
+        return self._group_of(self.pcp_groups, rank, "PCP")
+
+    def dp_group_of(self, rank: int) -> LwdRankGroup:
+        return self._group_of(self.dp_groups, rank, "DP")
+
+    def engram_dp_group_of(self, rank: int) -> LwdRankGroup:
+        return self._group_of(self.engram_dp_groups, rank, "Engram DP")
+
+    def ep_group_of(self, rank: int) -> LwdRankGroup:
+        return self._group_of(self.ep_groups, rank, "EP")
+
+    def _group_of(
+        self, groups: tuple[LwdRankGroup, ...], rank: int, kind: str
+    ) -> LwdRankGroup:
+        for group in groups:
+            if rank in group:
+                return group
+        raise ValueError(
+            f"[LWD] rank {rank} is in no {kind} group of [0, {self.world_size})"
+        )
+
+    def channel_endpoints_of(self, rank: int) -> tuple[LwdChannelEndpoints, ...]:
+        """The channel pairs this rank holds; empty for non-endpoint ranks."""
+        return tuple(
+            endpoints
+            for endpoints in self.channel_endpoints
+            if rank in (endpoints.edge_rank, endpoints.cloud_rank)
+        )
+
+
+def lwd_check_parallel_config(vllm_config: VllmConfig) -> None:
+    """Reject at config time what the LWD deployment cannot host.
+
+    Every process reads the same topology, so both sides fail at startup,
+    before any worker joins the world.
+
+    Raises:
+        NotImplementedError: A parallel feature, the topology or the Engram
+            placement is unsupported, or the edge instance enables prefill
+            context parallelism.
+        ValueError: The tensor parallel size differs from the TP ranks of each
+            DP of the local instance, a host edge enables tensor parallelism,
+            or co-located cloud ranks do not share their Engram table.
+
+    """
+    lwd_config = vllm_config.lwd_config
+    assert lwd_config is not None
+    parallel_config = vllm_config.parallel_config
+    engram_config = vllm_config.engram_config
+    pcp_size = parallel_config.prefill_context_parallel_size
+    unsupported = [
+        name
+        for name, enabled in (
+            ("pipeline parallelism", parallel_config.pipeline_parallel_size > 1),
+            (
+                "prefill context parallelism on the edge instance",
+                pcp_size > 1 and lwd_config.role == "edge",
+            ),
+            (
+                "decode context parallelism",
+                parallel_config.decode_context_parallel_size > 1,
+            ),
+            ("elastic EP", parallel_config.enable_elastic_ep),
+            (
+                "Engram embedding_across_dp",
+                engram_config is not None and engram_config.embedding_across_dp,
+            ),
+        )
+        if enabled
+    ]
+    if unsupported:
+        raise NotImplementedError(
+            f"[LWD] not supported in edge-cloud mode: {', '.join(unsupported)}"
+        )
+    # The DP layout is deliberately NOT checked here. Its rule is a property of
+    # the role (edge=1, cloud=len(dp)), and the launch value is only available
+    # while the engine is created: an independent non-MoE DP engine resets
+    # `data_parallel_size` to 1, and vLLM rebuilds derived configs afterwards
+    # (`replace`, e.g. the draft model config), so a check on this object would
+    # reject a valid launch. The engine dispatch and the control plane enforce
+    # the rule with the captured launch size instead; both are transport
+    # agnostic.
+    if lwd_config.topology.is_host_comm:
+        # Host comm has no shared HCCL world and no topology ranks, so the
+        # rank-allocation checks below do not apply; the cloud's own launch
+        # builds its PCP groups.
+        return
+    # Raises for topologies the shared HCCL world cannot host.
+    spec = LwdParallelGroupsSpec.from_topology(lwd_config.topology)
+    # The topology gives every DP of an instance the same rank count, split
+    # into TP ranks per PCP rank. Only the TP size is checked here: vLLM
+    # derives draft execution configs from this one with `replace` (the
+    # Ascend replicated draft runs with PCP=1), and those run through here
+    # too. The launched PCP size is checked where only launch configs arrive,
+    # in `_lwd_initialize_model_parallel`.
+    dp_ranks = lwd_config.instance.dp[0].ranks
+    topology_pcp_size = lwd_config.instance.prefill_context_parallel_size
+    tp_size = len(dp_ranks) // topology_pcp_size
+    if parallel_config.tensor_parallel_size != tp_size:
+        raise ValueError(
+            f"[LWD] tensor parallel size {parallel_config.tensor_parallel_size} "
+            f"!= {tp_size} TP ranks per DP of {lwd_config.role} instance "
+            f"{lwd_config.instance_id} (prefill_context_parallel_size "
+            f"{topology_pcp_size} in the topology)"
+        )
+    if lwd_config.role == "cloud":
+        _lwd_check_engram_sharing(vllm_config, spec)
+
+
+def _lwd_rank_grid(ranks: LwdRankGroup, pcp_size: int) -> tuple[LwdRankGroup, ...]:
+    """Split the ranks of one DP into TP groups, one per PCP rank.
+
+    The ranks are listed in `[pcp, tp]` order, the native layout: the TP ranks
+    of PCP rank 0 first. Column `tp` of the returned rows is the PCP group of
+    that TP position.
+    """
+    tp_size, remainder = divmod(len(ranks), pcp_size)
+    if remainder:
+        raise ValueError(
+            f"[LWD] {len(ranks)} ranks per DP do not form {pcp_size} prefill "
+            "context parallel ranks of equal size"
+        )
+    return tuple(ranks[pcp * tp_size : (pcp + 1) * tp_size] for pcp in range(pcp_size))
+
+
+def _lwd_host_local_groups(dps: tuple[LwdDP, ...], pcp_size: int) -> list[LwdRankGroup]:
+    """Group the DP replicas and PCP ranks of one instance by TP position and
+    host.
+
+    Every DP lists its ranks as the same `[pcp, tp]` grid, so the ranks at one
+    TP position are the PCP ranks of every DP replica: they all hold the same
+    shard of the table and map one host copy.
+
+    Native derives the same grouping from rank numbering, because a
+    centralized deployment has only ranks to go by: it takes the greatest
+    divisor of the DP count (Ascend's call site passes DP x PCP) that keeps
+    the ranks whole within a node, then verifies the node boundaries with
+    `in_the_same_node_as` (`_engram_dp_shard_size`). A topology names the host
+    of every DP, so the address is the node identity and the grouping is
+    direct.
+
+    Groups of one host may differ in size from those of another, which the
+    native shard size, a single number for the whole deployment, cannot
+    express.
+    """
+    by_host: dict[str, list[tuple[LwdRankGroup, ...]]] = {}
+    for dp in dps:
+        columns = tuple(zip(*_lwd_rank_grid(dp.ranks, pcp_size)))
+        by_host.setdefault(dp.addr, []).append(columns)
+    return [
+        tuple(sorted(rank for column in columns for rank in column))
+        for columns_of_host in by_host.values()
+        for columns in zip(*columns_of_host)
+    ]
+
+
+def _lwd_check_engram_sharing(
+    vllm_config: VllmConfig, spec: LwdParallelGroupsSpec
+) -> None:
+    """Require `dp_shared_memory` for the ranks of a shared Engram group.
+
+    A singleton Engram DP group splits its table by TP alone and returns early.
+    A larger group, the co-located DP replicas and PCP ranks of one TP
+    position, must map one host table with `dp_shared_memory=True`; otherwise
+    each of its ranks shards the table again over `TP x Engram DP`. Eight TP
+    ranks and two PCP ranks produce 16 shards of 24 hash columns, which the
+    table rejects for uneven heads. Sharing also avoids one pinned-table copy
+    per rank.
+
+    The flag is required explicitly because Ascend may resolve its default after
+    this check, with sharing off.
+
+    Raises:
+        ValueError: Co-located DP replicas or PCP ranks serve Engram without
+            `dp_shared_memory`.
+
+    """
+    model_config = vllm_config.model_config
+    if model_config is None or not model_has_engram_layers(model_config):
+        return
+    lwd_config = vllm_config.lwd_config
+    assert lwd_config is not None
+    shared = max(
+        len(spec.engram_dp_group_of(rank))
+        for dp in lwd_config.instance.dp
+        for rank in dp.ranks
+    )
+    if shared == 1:
+        return
+    engram_config = vllm_config.engram_config
+    if engram_config is not None and engram_config.dp_shared_memory:
+        return
+    raise ValueError(
+        f"[LWD] {shared} ranks of {lwd_config.role} instance "
+        f"{lwd_config.instance_id} share a host at one tensor parallel "
+        "position (its DP replicas and PCP ranks), which needs --engram-config "
+        '\'{"cpu_offload":true,"dp_shared_memory":true}\': co-located ranks '
+        "map one Engram table instead of splitting it over tensor parallel x "
+        "Engram data parallel shards"
+    )

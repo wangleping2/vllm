@@ -56,6 +56,7 @@ from vllm.model_executor.layers.quantization.online.lm_head import (
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.reload.inplace import reload_weights
 from vllm.model_executor.models.interfaces import requires_raw_input_tokens
+from vllm.model_executor.models.utils import lwd_role_of, lwd_skips_module
 from vllm.model_executor.offloader import (
     create_offloader,
     get_offloader,
@@ -146,7 +147,11 @@ from vllm.v1.worker.gpu.lora_utils import (
 )
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
-from vllm.v1.worker.gpu.model_states import init_model_state
+from vllm.v1.worker.gpu.model_states import (
+    init_model_state,
+    resolve_model_state_cls,
+)
+from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
 from vllm.v1.worker.gpu.pp_utils import PPHandler
 from vllm.v1.worker.gpu.sample.batch_shard import (
@@ -303,9 +308,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.use_aux_hidden_state_outputs = False
         if self.speculative_config is not None:
             if self.is_last_pp_rank:
-                self.speculator = init_speculator(
-                    self.vllm_config, self.device, self.req_states
-                )
+                self.speculator = self.create_speculator()
 
             self.use_aux_hidden_state_outputs = (
                 self.speculative_config.uses_aux_hidden_states
@@ -388,6 +391,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             tasks.extend(PoolingRunner.get_supported_tasks(self.model))
         return tuple(tasks)
 
+    def create_speculator(self) -> Any:
+        return init_speculator(self.vllm_config, self.device, self.req_states)
+
+    def resolve_model_state_cls(self, model: nn.Module) -> type[ModelState]:
+        return resolve_model_state_cls(self.vllm_config, model)
+
+    def create_model_state(self) -> ModelState:
+        return init_model_state(
+            self.vllm_config, self.model, self.encoder_cache, self.device
+        )
+
     def load_model(
         self,
         load_dummy_weights: bool = False,
@@ -437,9 +451,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             time_after_load - time_before_load,
         )
 
-        self.model_state = init_model_state(
-            self.vllm_config, self.model, self.encoder_cache, self.device
-        )
+        # Initialize the components that require the model.
+        self.model_state = self.create_model_state()
 
         self.decode_query_len = (
             self.num_speculative_steps
@@ -1066,7 +1079,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
         if self.supports_mm_inputs and self.is_first_pp_rank:
             mm_config = self.model_config.multimodal_config
-            if mm_config is not None and not mm_config.skip_mm_profiling:
+            # profile_run is a worker RPC that runs after the model-init
+            # `set_current_vllm_config` context has exited, so the
+            # process-global lwd_role() would read None here; read the role
+            # off the runner's own persistent vllm_config instead.
+            if lwd_skips_module("visual", lwd_role_of(self.vllm_config)):
+                # LWD roles that do not own the vision tower have no encoder to
+                # profile: the edge encodes and ships prompt embeddings. The
+                # encoder cache itself is created unconditionally.
+                logger.info(
+                    "Skipping multimodal encoder profiling: the vision tower "
+                    "belongs to the other LWD role."
+                )
+            elif mm_config is not None and not mm_config.skip_mm_profiling:
                 mm_budget = MultiModalBudget(
                     self.vllm_config, self.mm_registry, enable_cache=False
                 )
@@ -1621,6 +1646,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             dcp_local_seq_lens=None,
             num_computed_tokens_np=num_computed_tokens_np,
             prefill_len_np=batch_req_state.prefill_len_np,
+            prompt_len_np=self.req_states.prompt_len.np[idx_mapping_np],
             num_computed_prefill_tokens_np=batch_req_state.num_computed_prefill_tokens_np,
             is_prefilling_np=batch_req_state.is_prefilling_np,
             has_prefill=batch_req_state.has_prefill,

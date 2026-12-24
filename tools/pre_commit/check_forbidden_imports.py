@@ -45,6 +45,10 @@ CHECK_IMPORTS = {
         ),
         allowed_files={
             # pickle
+            # Round-trip only trusted, in-process LWD configuration snapshots.
+            "tests/config/lwd/test_entry.py",
+            # Measures the pickle stream of a trusted, in-process LWD placeholder.
+            "tests/v1/lwd_control/test_meta_embeds_transport.py",
             "vllm/multimodal/hasher.py",
             "vllm/transformers_utils/config.py",
             "vllm/model_executor/models/registry.py",

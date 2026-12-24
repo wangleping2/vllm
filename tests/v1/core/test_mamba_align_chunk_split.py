@@ -438,3 +438,32 @@ def test_unaligned_resume_never_runs_past_its_block(
             f"intermediate chunk end {end} is neither block-aligned nor the "
             f"partial-tail stop ({tail_stop})"
         )
+
+
+def test_lwd_window_chunk_runs_before_a_full_block_has_arrived() -> None:
+    """An LWD request can only prefill the rows the edge has sent, and that
+    window does not grow while the request waits: a sub-block chunk runs even
+    when a step could fit the whole block. A request without such a window
+    waits for that step."""
+    (request,) = create_requests(1, num_tokens=30000, block_size=ATTN_BLOCK_SIZE)
+    block_size, window_rows = 11392, 8192
+    stub = SimpleNamespace(
+        block_size=block_size,
+        cache_config=SimpleNamespace(block_size=block_size),
+        use_eagle_block_drop=False,
+        num_hash_lookahead_tokens=0,
+        max_num_scheduled_tokens=block_size,
+        scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
+        mamba_partial_cache_hit=False,
+        mamba_shared_prefix_checkpoint=False,
+        hash_block_size=ATTN_BLOCK_SIZE,
+        mamba_has_prefill_checkpoint_blocks=False,
+    )
+
+    request.lwd_window_cap = window_rows
+    assert (
+        Scheduler._mamba_block_aligned_split(stub, request, window_rows) == window_rows
+    )
+
+    request.lwd_window_cap = None
+    assert Scheduler._mamba_block_aligned_split(stub, request, window_rows) == 0

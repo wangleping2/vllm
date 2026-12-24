@@ -25,10 +25,11 @@ If you only need to use the distributed environment without model/pipeline
 
 import contextlib
 import gc
+import os
 import pickle
 import weakref
 from collections import deque, namedtuple
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
@@ -55,6 +56,7 @@ from vllm.distributed.utils import (
     get_cached_tcp_store_client,
 )
 from vllm.logger import init_logger
+from vllm.lwd_logger import lwd_file_logger
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.utils.network_utils import get_distributed_init_method
 from vllm.utils.system_utils import suppress_stdout
@@ -63,6 +65,7 @@ from vllm.utils.torch_utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
     from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 
 
@@ -507,7 +510,7 @@ class GroupCoordinator:
                 )
                 # a group with `gloo` backend, to allow direct coordination between
                 # processes through the CPU.
-                with suppress_stdout():
+                with gloo_fixport_tag(group_name, ranks), suppress_stdout():
                     cpu_group = torch.distributed.new_group(
                         ranks, backend="gloo", timeout=self.cpu_timeout
                     )
@@ -1863,6 +1866,21 @@ def init_distributed_environment(
     world_pg_store: Store | None = None
     if (
         config is not None
+        and config.lwd_config is not None
+        and not config.lwd_config.topology.is_host_comm
+    ):
+        # Device comm: the topology supplies every side's global rank and the
+        # shared world size, so the caller's per-instance args are replaced.
+        world_size, rank, distributed_init_method = _lwd_world_args(config, rank)
+        # Pin the WORLD group's gloo listeners into this DP's fixport band for
+        # the preloaded bind shim: must run after the rank remap above (the
+        # caller's rank is instance-local) and before init_world_group below
+        # (the bind happens there). The shim reads the env lazily at bind()
+        # time, so exporting here is in time even though it preloaded at
+        # process start.
+        _export_lwd_gloo_fixport_env(config.lwd_config.topology, rank)
+    elif (
+        config is not None
         and config.parallel_config.distributed_executor_backend != "external_launcher"
         and (
             config.parallel_config.nnodes > 1
@@ -1871,6 +1889,12 @@ def init_distributed_environment(
         and not enable_elastic_ep
     ):
         parallel_config = config.parallel_config
+        # Native path, shared with LWD host comm: the sides are separate
+        # launches with no cross-side world, but a multi-DP instance still
+        # folds DP into its own world exactly like a plain deployment (the
+        # LWD DP engine keeps data_parallel_size > 1, so the model parallel
+        # groups must see the DP-wide world or the reshape below in
+        # initialize_model_parallel cannot divide it).
         # adjust to take into account data parallelism
         # offset the rank by the data parallel rank
         rank = parallel_config.data_parallel_rank * world_size + rank
@@ -2027,6 +2051,15 @@ def init_distributed_environment(
             "world group already initialized with a different world size"
         )
     if config is not None and config.parallel_config.nnodes_within_dp > 1:
+        if config.lwd_config is not None:
+            # The inner-DP world derives its rank grid from the native
+            # uniform (dp, tp) layout, which the LWD shared edge-cloud
+            # world does not follow; multi-node DP inside one LWD instance
+            # is rejected until the groups come from the topology.
+            raise NotImplementedError(
+                "[LWD] multi-node data parallel ranks of one instance are "
+                "not supported in edge-cloud mode"
+            )
         if parallel_config.data_parallel_size > 1:
             world_size_inner_dp = parallel_config.world_size
             group_ranks = [
@@ -2122,6 +2155,13 @@ def initialize_model_parallel(
     from vllm.config import get_current_vllm_config
 
     config = get_current_vllm_config()
+    if config.lwd_config is not None and not config.lwd_config.topology.is_host_comm:
+        _lwd_initialize_model_parallel(config, tensor_model_parallel_size, backend)
+        return
+    # Host comm (data_plane_comm=host): no shared cross-side world, so the
+    # topology-derived groups do not apply; fall through to the native
+    # init path (each instance builds its own TP/DP groups like a plain
+    # vLLM deployment).
     data_parallel_size = config.parallel_config.data_parallel_size
     enable_elastic_ep = config.parallel_config.enable_elastic_ep
     parallel_config = config.parallel_config
@@ -2401,6 +2441,199 @@ def initialize_model_parallel(
         _ETP.rank_in_group,
         _EP.rank_in_group if _EP is not None else "N/A",
         _EPLB.rank_in_group if _EPLB is not None else "N/A",
+    )
+
+
+def _lwd_world_args(vllm_config: "VllmConfig", rank: int) -> tuple[int, int, str]:
+    """World size, global rank and init method of the shared LWD HCCL world.
+
+    Executors and workers number their ranks within the local instance DP,
+    as in a centralized deployment; only the torch world uses the global
+    ranks of the topology, the way native data parallelism offsets the rank
+    above. Global rank 0 hosts the store, so `master_addr` must be its host.
+    """
+    lwd_config = vllm_config.lwd_config
+    assert lwd_config is not None
+    parallel_config = vllm_config.parallel_config
+    dp_ranks = lwd_config.instance.dp[parallel_config.data_parallel_index].ranks
+    distributed_init_method = get_distributed_init_method(
+        parallel_config.master_addr, parallel_config.master_port
+    )
+    world_size = lwd_config.topology.deployment.hccl_world_size
+    if world_size is None:
+        raise ValueError("[LWD] hccl_world_size is required for LWD device comm")
+    return (world_size, dp_ranks[rank], distributed_init_method)
+
+
+def _export_lwd_gloo_fixport_env(topology: "Any", rank: int) -> None:
+    """Export the LWD gloo fixport band of ``rank``'s DP for the bind shim.
+
+    Called with the remapped GLOBAL rank inside init_distributed_environment
+    (LWD device comm only); host comm resolves None and exports nothing,
+    leaving the preloaded shim fully bypassed.
+    """
+    band = topology.gloo_fixport_of_rank(rank)
+    if band is None:
+        return
+    base, span = band
+    os.environ["GLOO_FIXPORT_BASE"] = str(base)
+    os.environ["GLOO_FIXPORT_SPAN"] = str(span)
+    logger.info(
+        "[lwd-gloofix] rank=%d world gloo band [%d, %d) from topology",
+        rank,
+        base,
+        base + span,
+    )
+
+
+@contextlib.contextmanager
+def gloo_fixport_tag(group_name: str, ranks: Any) -> Iterator[None]:
+    """Label the gloo new_group built inside for the preloaded bind shim.
+
+    Platform-independent (nothing here touches any accelerator): the shim
+    reads GLOO_FIXPORT_TAG at bind() time and pins only the WORLD group's
+    listener into the topology's fixport band. new_group constructs the
+    gloo listener synchronously, so the value read at bind() time names
+    exactly this group; the env is removed afterwards so a later bind can
+    never inherit a stale label. Deployments without the shim pay one
+    env-set per group, which is free.
+    """
+    os.environ["GLOO_FIXPORT_TAG"] = f"{group_name}:{list(ranks)}"
+    try:
+        yield
+    finally:
+        os.environ.pop("GLOO_FIXPORT_TAG", None)
+
+
+def _lwd_initialize_model_parallel(
+    vllm_config: "VllmConfig", tensor_model_parallel_size: int, backend: str | None
+) -> None:
+    """Build the groups of the HCCL world shared by the LWD edge and cloud.
+
+    The edge and cloud rank counts differ, so the native uniform rank grid
+    does not apply; the groups come from the topology instead, see
+    `LwdParallelGroupsSpec`. The config was checked by
+    `lwd_check_parallel_config`; here only the launched world is checked.
+    """
+    from vllm.distributed.lwd import LwdParallelGroupsSpec
+
+    parallel_config = vllm_config.parallel_config
+    assert vllm_config.lwd_config is not None
+    spec = LwdParallelGroupsSpec.from_topology(vllm_config.lwd_config.topology)
+    world_size = torch.distributed.get_world_size()
+    if world_size != spec.world_size:
+        raise ValueError(
+            f"[LWD] torch world size {world_size} != topology "
+            f"hccl_world_size {spec.world_size}"
+        )
+    rank = torch.distributed.get_rank()
+    tp_group = spec.tp_group_of(rank)
+    if len(tp_group) != tensor_model_parallel_size:
+        raise ValueError(
+            f"[LWD] tensor parallel size {tensor_model_parallel_size} != "
+            f"{len(tp_group)} ranks {list(tp_group)} of rank {rank} in the topology"
+        )
+    pcp_group = spec.pcp_group_of(rank)
+    launched_pcp_size = parallel_config.prefill_context_parallel_size
+    if len(pcp_group) != launched_pcp_size:
+        raise ValueError(
+            f"[LWD] prefill context parallel size {launched_pcp_size} != "
+            f"{len(pcp_group)} ranks {list(pcp_group)} of rank {rank} in the "
+            "topology"
+        )
+
+    global _TP, _ETP, _DCP, _PCP, _PP, _DP, _EP, _EPLB, _ENGRAM_DP
+    assert _TP is None, "tensor model parallel group is already initialized"
+    backend = backend or torch.distributed.get_backend(get_world_group().device_group)
+    local_rank = get_world_group().local_rank
+    tp_groups = [list(group) for group in spec.tp_groups]
+    pcp_groups = [list(group) for group in spec.pcp_groups]
+    singleton_groups = [list(group) for group in spec.singleton_groups]
+    dp_groups = [list(group) for group in spec.dp_groups]
+    ep_groups = [list(group) for group in spec.ep_groups]
+    _TP = init_model_parallel_group(
+        tp_groups,
+        local_rank,
+        backend,
+        use_message_queue_broadcaster=True,
+        group_name="tp",
+    )
+    _ETP = _TP
+    _DCP = init_model_parallel_group(
+        singleton_groups,
+        local_rank,
+        backend,
+        use_message_queue_broadcaster=True,
+        group_name="dcp",
+    )
+    _PCP = init_model_parallel_group(pcp_groups, local_rank, backend, group_name="pcp")
+    _PP = init_model_parallel_group(
+        singleton_groups, local_rank, backend, group_name="pp"
+    )
+    # Non-MoE DP ranks run as independent engines, so their DP groups stay
+    # singletons; MoE engines run on the native DP engine core, whose DP
+    # collectives span the co-located ranks of every cloud DP.
+    is_moe = vllm_config.model_config is None or vllm_config.model_config.is_moe
+    _DP = init_model_parallel_group(
+        dp_groups if is_moe else singleton_groups,
+        local_rank,
+        backend,
+        group_name="dp",
+    )
+    # The Engram group joins the ranks of one host that share a TP position,
+    # its DP replicas and PCP ranks: they map one host table instead of one
+    # each, which keeps the driver's pinned pool from holding a copy per
+    # rank. One rank per host and position has nothing to share, so the table
+    # is split by TP alone and no group is built -- an absent group is how the
+    # native path below `engram_dp_size > 1` says that, and the readers rely on
+    # it: a lookup takes the gathering path whenever the group exists, where it
+    # needs the DP token metadata that vLLM only publishes above one DP
+    # replica.
+    #
+    # The decision reads the whole topology rather than this rank's own
+    # group: group creation is a world collective, so one side finding its
+    # replicas co-located while the other does not would have that side
+    # create a group the other never joins, deadlocking before any error
+    # surfaces. The same reason keeps the decision independent of
+    # `engram_config`, which the native path consults but only the cloud has.
+    engram_dp_shares_a_host = any(len(group) > 1 for group in spec.engram_dp_groups)
+    assert _ENGRAM_DP is None, "engram data parallel group is already initialized"
+    if engram_dp_shares_a_host:
+        _ENGRAM_DP = init_model_parallel_group(
+            [list(group) for group in spec.engram_dp_groups],
+            local_rank,
+            backend,
+            group_name="edp",
+        )
+    if is_moe:
+        # The MoE all2all rides the EP group, so it spans the whole instance:
+        # an EP group per TP group would route each token to the experts of
+        # one DP replica only, which produces garbage rather than an error.
+        _EP = init_model_parallel_group(
+            ep_groups,
+            local_rank,
+            backend,
+            group_name="ep",
+            use_all2all=parallel_config.use_all2all,
+        )
+        if parallel_config.enable_eplb:
+            _EPLB = init_model_parallel_group(
+                ep_groups, local_rank, backend, group_name="eplb"
+            )
+    engram_config = vllm_config.engram_config
+    lwd_file_logger.info(
+        "[LWD] rank %d in world size %d: TP group %s, PCP group %s, DP group %s, "
+        "Engram group %s (built=%s, shared=%s), EP group %s, data-plane channels %s",
+        rank,
+        world_size,
+        list(tp_group),
+        list(pcp_group),
+        spec.dp_group_of(rank),
+        spec.engram_dp_group_of(rank),
+        engram_dp_shares_a_host,
+        engram_config is not None and engram_config.dp_shared_memory,
+        spec.ep_group_of(rank),
+        spec.channel_endpoints_of(rank),
     )
 
 

@@ -453,6 +453,13 @@ class PCPManager:
         assert self._global_batch is not None
         return self._global_batch
 
+    @property
+    def local_gather_idx(self) -> torch.Tensor:
+        """Global-batch row of every rank-local row, graph padding included;
+        padding rows point at row 0."""
+        assert self._local_gather_idx is not None
+        return self._local_gather_idx
+
     def partition_batch(
         self, input_batch: InputBatch, batch_desc: "BatchExecutionDescriptor"
     ) -> InputBatch:
@@ -704,6 +711,11 @@ class PCPManager:
             ),
             num_computed_tokens_np=local_start_pos_np,
             prefill_len_np=local_prefill_len_np,
+            prompt_len_np=(
+                None
+                if input_batch.prompt_len_np is None
+                else input_batch.prompt_len_np[local_to_global_batch_req_idx_np]
+            ),
             num_computed_prefill_tokens_np=local_num_computed_prefill_tokens_np,
             is_prefilling_np=local_is_prefilling_np,
             max_seq_len_np=None,
