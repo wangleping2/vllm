@@ -29,7 +29,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from vllm.config.lwd import LwdConnectionId
-from vllm.lwd_logger import lwd_file_logger, lwd_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.v1.core.sched.output import (
     LwdBatch,
     LwdBatchType,
@@ -168,7 +168,9 @@ class LwdEdgeScheduler(LwdBaseScheduler):
             lwd_config.topology.deployment.scene == "edge_share"
             and not lwd_config.topology.dynamic_membership
         )
-        connections = tuple(sorted(c.connection_id for c in lwd_config.connections))
+        connections = tuple(
+            sorted(c.connection_id for c in lwd_config.initial_connections)
+        )
         self._lwd_connections = connections
         # Liveness verdict of the engine's sweep (frozen snapshot,
         # atomically swapped in via lwd_update_silent_routes): a route the
@@ -198,7 +200,7 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         # max_num_seqs is one cloud DP's seat count (the handshake rejects a
         # mismatch), so the edge serves that many per connection and this
         # product is the concurrency the deployment actually offers.
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[edge-sched] seats: %d per connection x %d connections = %d",
             self.max_num_running_reqs,
             len(connections),

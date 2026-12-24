@@ -97,6 +97,18 @@ class LwdEdgeRuntimeConnector:
     def has_work(self) -> bool:
         return bool(self._connecting or self._pending or self._releasing)
 
+    def has_pair(self, edge_name: str, cloud_name: str) -> bool:
+        """Whether any command or release state still names this pair."""
+        keys = (
+            *self._connecting,
+            *self._pending,
+            *self._releasing,
+            *self._release_waiters,
+        )
+        return any(
+            key.edge_name == edge_name and key.cloud_name == cloud_name for key in keys
+        )
+
     def handle(self, command: LwdEdgeCommand) -> None:
         try:
             if command.operation == "activate":

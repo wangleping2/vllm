@@ -660,6 +660,20 @@ class LwdTopology:
         return self.deployment.data_plane_comm == "host"
 
     @property
+    def is_static_edge_share_plan(self) -> bool:
+        """Whether this static layout uses the edge_share plan membership
+        runtime. The mode is selected from the existing schema; it has no
+        YAML switch of its own."""
+        host = self.deployment.data_plane_host
+        return (
+            self.deployment.scene == "edge_share"
+            and not self.deployment.dynamic_membership
+            and self.deployment.data_plane_comm == "host"
+            and host is not None
+            and host.deployment == "in_process"
+        )
+
+    @property
     def dynamic_membership(self) -> bool:
         return self.deployment.dynamic_membership
 
@@ -676,7 +690,9 @@ class LwdTopology:
     @property
     def allows_sparse_instance_ids(self) -> bool:
         """Whether instance IDs are role-unique identities rather than indices."""
-        return self.deployment.scene == "lwd_cluster" and self.is_host_comm
+        return (
+            self.deployment.scene == "lwd_cluster" and self.is_host_comm
+        ) or self.is_static_edge_share_plan
 
     def rpc_port_owner(self, endpoint: str) -> int | None:
         """Edge instance that declares `endpoint` as its `api.rpc_port`."""
@@ -774,6 +790,7 @@ class LwdTopology:
                     "[LWD] ctrl_port is required on clouds and omitted on edges"
                 )
         self._validate_scene()
+        self._validate_static_edge_share_plan()
         self._validate_coordination()
         self._validate_gateway()
         self._validate_api()
@@ -787,6 +804,30 @@ class LwdTopology:
             self._validate_ranks()
         self._validate_control_ports()
         self._validate_gloo_fixport()
+
+    def _validate_static_edge_share_plan(self) -> None:
+        if not self.is_static_edge_share_plan:
+            return
+        if not any(edge.id == 0 for edge in self.edges):
+            raise ValueError("[LWD] static edge_share plan requires the primary edge 0")
+        if any(edge.id >= LWD_API_MAX_FRONTENDS for edge in self.edges):
+            raise ValueError(
+                "[LWD] static edge_share plan edge ids must be below "
+                f"LWD_API_MAX_FRONTENDS={LWD_API_MAX_FRONTENDS}"
+            )
+        for cloud in self.clouds:
+            coordination = cloud.coordination
+            if coordination is None or not coordination.enabled:
+                raise ValueError(
+                    "[LWD] static edge_share plan requires enabled coordination "
+                    f"on cloud {cloud.id}"
+                )
+            for dp in cloud.dp:
+                if dp.coord_port is None:
+                    raise ValueError(
+                        "[LWD] static edge_share host in_process requires "
+                        f"coord_port on cloud {cloud.id} dp {dp.dp_idx}"
+                    )
 
     def _validate_dynamic_layout(self) -> None:
         if self.deployment.edges_num or self.deployment.clouds_num:
@@ -1319,8 +1360,24 @@ class LwdTopologyUpdateRejected:
     reason: str
 
 
+@dataclass(frozen=True)
+class LwdStaticEdgeSharePlanUpdate:
+    """A validated update between two live static edge_share plans.
+
+    Pair additions and removals may coexist. An ID present in both plans is
+    an existing instance and must stay byte-identical; an ID removed here is
+    free for a later revision, but not for this one.
+    """
+
+    added_links: tuple[LwdLink, ...]
+    removed_links: tuple[LwdLink, ...]
+    new_topology: LwdTopology
+
+
 def _first_change(path: str, old: Any, new: Any) -> str | None:
     """Deepest differing field of two ``asdict`` trees, as ``path: a -> b``."""
+    if old == new:
+        return None
     if isinstance(old, dict) and isinstance(new, dict):
         for key in sorted(set(old) | set(new)):
             if key not in old:
@@ -1488,3 +1545,148 @@ def diff_topology(
             conn for conn in edge_conns if conn.connection_id.cloud_id == link.cloud
         )
     return LwdTopologyIncrement(new_edge_ids, new_cloud_ids, tuple(connections), new)
+
+
+def _static_edge_share_plan_globals(topology: LwdTopology) -> dict[str, Any]:
+    """Global blocks frozen while the static edge_share plan changes."""
+    canonical = asdict(topology)
+    for field in (
+        "edges",
+        "clouds",
+        "instance_links",
+        "digest",
+        "frontend_digest",
+    ):
+        canonical.pop(field, None)
+    deployment = canonical["deployment"]
+    deployment.pop("edges_num")
+    deployment.pop("clouds_num")
+    return canonical
+
+
+def diff_static_edge_share_plan(
+    old: LwdTopology, new: LwdTopology
+) -> LwdStaticEdgeSharePlanUpdate | LwdTopologyUpdateRejected:
+    """Validate a static edge_share plan revision.
+
+    Pairs may be added or removed, and additions may reuse IDs freed by an
+    earlier accepted revision. Within one revision a removed ID is absent
+    from the new plan by definition; re-adding it would look like modifying
+    an existing instance and is rejected. Removed and added pairs may
+    coexist as long as their identities differ.
+    """
+    if not old.is_static_edge_share_plan or not new.is_static_edge_share_plan:
+        return LwdTopologyUpdateRejected(
+            "plan membership requires static edge_share host in_process"
+        )
+    if old.digest == new.digest:
+        return LwdStaticEdgeSharePlanUpdate((), (), new)
+    old_globals = _static_edge_share_plan_globals(old)
+    new_globals = _static_edge_share_plan_globals(new)
+    for name, old_block in old_globals.items():
+        change = _first_change(name, old_block, new_globals[name])
+        if change is not None:
+            return LwdTopologyUpdateRejected(f"global block changed: {change}")
+
+    old_edges = {instance.id: instance for instance in old.edges}
+    old_clouds = {instance.id: instance for instance in old.clouds}
+    new_edges = {instance.id: instance for instance in new.edges}
+    new_clouds = {instance.id: instance for instance in new.clouds}
+    if 0 not in old_edges or 0 not in new_edges:
+        return LwdTopologyUpdateRejected("edge 0 cannot be removed")
+    for role, old_instances, new_instances in (
+        ("edge", old_edges, new_edges),
+        ("cloud", old_clouds, new_clouds),
+    ):
+        for identity, instance in old_instances.items():
+            fresh = new_instances.get(identity)
+            if fresh is None:
+                continue
+            change = _first_change(
+                f"{role} {identity}", asdict(instance), asdict(fresh)
+            )
+            if change is not None:
+                return LwdTopologyUpdateRejected(
+                    f"existing instance modified: {change}"
+                )
+
+    assert old.instance_links is not None
+    assert new.instance_links is not None
+    old_links = set(old.instance_links)
+    new_links = set(new.instance_links)
+    old_edge_ids = set(old_edges)
+    old_cloud_ids = set(old_clouds)
+    new_edge_ids = set(new_edges)
+    new_cloud_ids = set(new_clouds)
+    surviving_old_links = {
+        link
+        for link in old_links
+        if link.edge in new_edge_ids and link.cloud in new_cloud_ids
+    }
+    if surviving_old_links - new_links:
+        link = sorted(
+            surviving_old_links - new_links, key=lambda item: (item.edge, item.cloud)
+        )[0]
+        return LwdTopologyUpdateRejected(
+            f"existing link removed: edge {link.edge} - cloud {link.cloud}"
+        )
+    reused_old_links = {
+        link
+        for link in new_links
+        if link.edge in old_edge_ids and link.cloud in old_cloud_ids
+    } - old_links
+    if reused_old_links:
+        link = sorted(reused_old_links, key=lambda item: (item.edge, item.cloud))[0]
+        return LwdTopologyUpdateRejected(
+            f"new link reuses existing instances: edge {link.edge} - cloud {link.cloud}"
+        )
+
+    removed_edges = old_edge_ids - new_edge_ids
+    removed_clouds = old_cloud_ids - new_cloud_ids
+    removed_links = old_links - new_links
+    old_edge_to_cloud = {link.edge: link.cloud for link in old_links}
+    old_cloud_to_edge = {link.cloud: link.edge for link in old_links}
+    for edge_id in sorted(removed_edges):
+        cloud_id = old_edge_to_cloud.get(edge_id)
+        if cloud_id not in removed_clouds:
+            return LwdTopologyUpdateRejected(
+                "removed pair must delete both edge and cloud: "
+                f"edge {edge_id} - cloud {cloud_id}"
+            )
+    for cloud_id in sorted(removed_clouds):
+        edge_id = old_cloud_to_edge.get(cloud_id)
+        if edge_id not in removed_edges:
+            return LwdTopologyUpdateRejected(
+                "removed pair must delete both edge and cloud: "
+                f"edge {edge_id} - cloud {cloud_id}"
+            )
+    if len(removed_edges) != len(removed_links):
+        return LwdTopologyUpdateRejected(
+            "removed pair count does not match removed links"
+        )
+
+    added_links = new_links - old_links
+    added_edges = new_edge_ids - old_edge_ids
+    added_clouds = new_cloud_ids - old_cloud_ids
+    if len(added_edges) != len(added_clouds):
+        return LwdTopologyUpdateRejected(
+            f"additions must be instance pairs: {len(added_edges)} edge(s) "
+            f"vs {len(added_clouds)} cloud(s)"
+        )
+    for link in sorted(added_links, key=lambda item: (item.edge, item.cloud)):
+        if link.edge not in added_edges or link.cloud not in added_clouds:
+            return LwdTopologyUpdateRejected(
+                "new link must connect a new edge and a new cloud: "
+                f"edge {link.edge} - cloud {link.cloud}"
+            )
+    if {link.edge for link in added_links} != added_edges or {
+        link.cloud for link in added_links
+    } != added_clouds:
+        return LwdTopologyUpdateRejected(
+            "new instances must each have exactly one added link"
+        )
+    return LwdStaticEdgeSharePlanUpdate(
+        tuple(sorted(added_links, key=lambda item: (item.edge, item.cloud))),
+        tuple(sorted(removed_links, key=lambda item: (item.edge, item.cloud))),
+        new,
+    )

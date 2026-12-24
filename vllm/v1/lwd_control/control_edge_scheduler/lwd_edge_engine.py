@@ -28,7 +28,7 @@ from vllm.config.lwd import LwdConnectionId, LwdTopologyIncrement
 from vllm.config.lwd.topology import LwdDPConnection
 from vllm.distributed.lwd.lwd_payload_scrambler import lwd_register_scramble_peer
 from vllm.exceptions import VLLMValidationError
-from vllm.lwd_logger import lwd_file_logger, lwd_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.outputs import RequestError
 from vllm.v1.core.sched.output import LwdBatchType
 from vllm.v1.engine import (
@@ -103,6 +103,16 @@ from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_edge_driver import (
 from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_edge_runtime import (
     LwdEdgeParamsReady,
     lwd_start_edge_discovery,
+)
+from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_protocol import LwdConnectionKey
+from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_static_edge_share_runtime import (
+    LwdStaticEdgeSharePlanReloadTick,
+    LwdStaticEdgeSharePlanRuntime,
+    lwd_start_static_edge_share_plan,
+)
+from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_static_plan import (
+    lwd_static_cloud_name,
+    lwd_static_edge_name,
 )
 from vllm.v1.lwd_control.lwd_exceptions import LwdTransferFailedError
 from vllm.v1.lwd_observability import lwd_observability
@@ -211,7 +221,9 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         self._lwd_serviceable_connections: set[tuple[int | str, int]] = set()
         self._lwd_draining_connections: set[tuple[int | str, int]] = set()
         self._lwd_dynamic_connector: LwdEdgeRuntimeConnector | None = None
-        self._lwd_dynamic_service: LwdEdgeDiscoveryService | None = None
+        self._lwd_dynamic_service: (
+            LwdEdgeDiscoveryService | LwdStaticEdgeSharePlanRuntime | None
+        ) = None
         self._lwd_prefix_enabled = bool(
             self.vllm_config.cache_config.enable_prefix_caching
         )
@@ -222,7 +234,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         )
         self._lwd_cloud_params: dict[LwdConnectionId, LwdCloudParamsNotify] = {}
         gateway = self.lwd_config.topology.gateway
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[LWD] coordination mode=%s gateway_url=%s",
             "gateway" if gateway.enabled else "direct",
             gateway.url if gateway.enabled else "-",
@@ -271,7 +283,10 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         self._lwd_heartbeat = LwdHeartbeatMonitor(
             LWD_HELLO_SILENT_S,
             _LWD_SWEEP_INTERVAL_S,
-            teardown_on_silent=not self.lwd_config.topology.dynamic_membership,
+            teardown_on_silent=not (
+                self.lwd_config.topology.dynamic_membership
+                or self.lwd_config.topology.is_static_edge_share_plan
+            ),
         )
         self._lwd_heartbeat.subscribe(
             lambda verdict: self.scheduler.lwd_update_silent_routes(
@@ -293,46 +308,58 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         self._lwd_clouds: dict[LwdConnectionId, LwdPeer] = {}
         plane = self._lwd_start_control_plane(generation=self._lwd_session_id)
         assert isinstance(plane, LwdEdgeControlPlane)
+        plan_mode = self.lwd_config.topology.is_static_edge_share_plan
         handshake_timeout_s = plane.spec.config.handshake_timeout_s
         # Assembly-time anchor: while this wait runs the engine serves
         # NOTHING (no io loop yet), so a request sent during it produces
         # zero engine logs by design — this line is how you tell that
         # state apart from a stuck engine thread.
-        lwd_file_logger.info(
-            "[edge] waiting for cloud handshakes: %d planned connections "
-            "(timeout %.0fs)",
-            len(self.lwd_config.connections),
-            handshake_timeout_s,
-        )
-        deadline = time.monotonic() + handshake_timeout_s
-        self._lwd_clouds.update(plane.wait_until_ready(handshake_timeout_s))
-        # Seed the accounts for the discovered connections (a beat that
-        # already arrived mid-assembly wins over the seeding). tuple()
-        # snapshot: _lwd_clouds also gains entries on the control-plane
-        # IO thread (a cloud's limits adopt mid-assembly), and a
-        # Python-level dict iteration raises on that insert while
-        # tuple(dict) completes in C.
-        for connection in tuple(self._lwd_clouds):
-            self._lwd_heartbeat.note_adopted(connection)
-        expected = len(self._lwd_clouds)
-        while len(self._lwd_cloud_params) < expected:
-            if not self._lwd_cloud_params_received.wait(
-                max(0.0, deadline - time.monotonic())
+        if plan_mode:
+            lwd_logger.info(
+                "[edge] static edge_share plan runtime active "
+                "(scene=edge_share data_plane_comm=host "
+                "data_plane_host.deployment=in_process); starts with zero "
+                "active pairs and the member runtime admits each cloud when ready"
+            )
+        else:
+            lwd_logger.info(
+                "[edge] waiting for cloud handshakes: %d planned connections "
+                "(timeout %.0fs)",
+                len(self.lwd_config.initial_connections),
+                handshake_timeout_s,
+            )
+            deadline = time.monotonic() + handshake_timeout_s
+            self._lwd_clouds.update(plane.wait_until_ready(handshake_timeout_s))
+            # Seed the accounts for the discovered connections (a beat that
+            # already arrived mid-assembly wins over the seeding). tuple()
+            # snapshot: _lwd_clouds also gains entries on the control-plane
+            # IO thread (a cloud's limits adopt mid-assembly), and a
+            # Python-level dict iteration raises on that insert while
+            # tuple(dict) completes in C.
+            for connection in tuple(self._lwd_clouds):
+                self._lwd_heartbeat.note_adopted(connection)
+            expected = len(self._lwd_clouds)
+            while len(self._lwd_cloud_params) < expected:
+                if not self._lwd_cloud_params_received.wait(
+                    max(0.0, deadline - time.monotonic())
+                ):
+                    missing = expected - len(self._lwd_cloud_params)
+                    raise RuntimeError(
+                        f"[LWD] edge engine init failed: {missing} of "
+                        f"{expected} cloud DP ranks accepted the handshake "
+                        f"but sent no scheduling limits within "
+                        f"{handshake_timeout_s}s"
+                    )
+                self._lwd_cloud_params_received.clear()
+            # Snapshot: a straggler cloud completes its handshake after the
+            # wait and its limits land on the IO thread while this loop runs.
+            for connection, params in tuple(self._lwd_cloud_params.items()):
+                self._lwd_adopt_cloud(connection, self._lwd_clouds[connection], params)
+            if (
+                not self.lwd_config.topology.dynamic_membership
+                or self._lwd_cloud_params
             ):
-                missing = expected - len(self._lwd_cloud_params)
-                raise RuntimeError(
-                    f"[LWD] edge engine init failed: {missing} of "
-                    f"{expected} cloud DP ranks accepted the handshake "
-                    f"but sent no scheduling limits within "
-                    f"{handshake_timeout_s}s"
-                )
-            self._lwd_cloud_params_received.clear()
-        # Snapshot: a straggler cloud completes its handshake after the
-        # wait and its limits land on the IO thread while this loop runs.
-        for connection, params in tuple(self._lwd_cloud_params.items()):
-            self._lwd_adopt_cloud(connection, self._lwd_clouds[connection], params)
-        if not self.lwd_config.topology.dynamic_membership or self._lwd_cloud_params:
-            self._lwd_configure_prefix_cache()
+                self._lwd_configure_prefix_cache()
         self.scheduler.lwd_send_to_cloud = self._lwd_send_to_cloud
         self.scheduler.lwd_refill_abort = self._lwd_abort_refill
         self.is_pooling_model = True
@@ -349,11 +376,15 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         self.scheduler.lwd_embed_queue_has_capacity = self._lwd_embed_queue_has_capacity
         self.step_fn = self.step_with_batch_queue
         self.model_executor = LwdEdgeExecutorProxy(self.model_executor)
-        if self.lwd_config.topology.dynamic_membership:
+        if plan_mode:
+            self._lwd_dynamic_connector, self._lwd_dynamic_service = (
+                lwd_start_static_edge_share_plan(self)
+            )
+        elif self.lwd_config.topology.dynamic_membership:
             self._lwd_dynamic_connector, self._lwd_dynamic_service = (
                 lwd_start_edge_discovery(self)
             )
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[edge] engine assembled: %d cloud DP ranks, native batch-queue "
             "stepping depth=%d",
             len(self._lwd_clouds),
@@ -588,7 +619,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             return runtime.connection_id
         return next(
             connection
-            for connection in self.lwd_config.connections
+            for connection in self.lwd_config.initial_connections
             if (connection.connection_id.cloud_id, connection.connection_id.dp_idx)
             == (peer.instance_id, peer.dp_rank)
         ).connection_id
@@ -648,6 +679,21 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                     (
                         EngineCoreRequestType.WAKEUP,
                         LwdEdgeParamsReady.from_connection_id(connection),
+                    )
+                )
+            elif self.lwd_config.topology.is_static_edge_share_plan:
+                assert isinstance(connection.edge_id, int)
+                assert isinstance(connection.cloud_id, int)
+                self.input_queue.put_nowait(
+                    (
+                        EngineCoreRequestType.WAKEUP,
+                        LwdEdgeParamsReady(
+                            LwdConnectionKey(
+                                lwd_static_edge_name(connection.edge_id),
+                                lwd_static_cloud_name(connection.cloud_id),
+                                connection.dp_idx,
+                            )
+                        ),
                     )
                 )
             return True
@@ -712,7 +758,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                 f"cloud={remote}; a mismatch makes the cloud hold prefills "
                 "behind decodes forever, so start both sides with the same values"
             )
-        lwd_file_logger.info("[cloud-params] %s limits verified: %s", dp_idx, local)
+        lwd_logger.info("[cloud-params] %s limits verified: %s", dp_idx, local)
 
     def _lwd_send_to_cloud(
         self,
@@ -951,6 +997,14 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
     def _handle_client_request(
         self, request_type: EngineCoreRequestType, request: Any
     ) -> None:
+        if request_type == EngineCoreRequestType.WAKEUP and isinstance(
+            request, LwdStaticEdgeSharePlanReloadTick
+        ):
+            service = self._lwd_dynamic_service
+            handle_reload = getattr(service, "handle_plan_reload", None)
+            if handle_reload is not None:
+                handle_reload()
+            return
         if request_type == EngineCoreRequestType.WAKEUP and isinstance(
             request, (LwdEdgeCommand, LwdEdgeParamsReady)
         ):

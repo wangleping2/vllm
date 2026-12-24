@@ -426,3 +426,121 @@ def test_the_attach_matches_on_the_frontend_digest_not_the_inventory() -> None:
     assert response["type"] == "LWD_FRONTEND_ERROR"
     assert "lwd_frontend_digest" in response["reason"]
     assert "fd-stable" in response["reason"] and "fd-different" in response["reason"]
+
+
+def test_sparse_barrier_waits_for_planned_indices_not_spare_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A spare frontend in slot 1 must not satisfy the barrier for slot 2."""
+    monkeypatch.setattr(frontend_attach, "_ATTACH_GRACE_S", 0.05)
+    server = _server()
+    server.expected_client_indices = (2,)
+
+    class CountingSocket(_IdleSocket):
+        def __init__(self) -> None:
+            self.polls = 0
+
+        def poll(self, timeout_ms: int) -> int:
+            self.polls += 1
+            return 0
+
+    socket = CountingSocket()
+    server._socket = socket
+    server._reported[1] = ("tcp://127.0.0.1:9001", "tcp://127.0.0.1:9002")
+
+    reported = server.wait_for_registrations()
+
+    assert socket.polls > 0
+    assert reported == {1: ("tcp://127.0.0.1:9001", "tcp://127.0.0.1:9002")}
+
+
+def _static_sparse_edge_share_yaml(path: Any, edge_ids: tuple[int, ...]) -> None:
+    edges = [
+        {
+            "id": edge_id,
+            "dp": [{"dp_idx": 0, "addr": "135.150.2.2"}],
+            "api": (
+                {"rpc_port": "135.150.2.2:23657"}
+                if edge_id == 0
+                else {"attach": "135.150.2.2:23657"}
+            ),
+        }
+        for edge_id in edge_ids
+    ]
+    clouds = [
+        {
+            "id": edge_id,
+            "dp": [
+                {
+                    "dp_idx": 0,
+                    "addr": f"16.32.2.{index + 2}",
+                    "ctrl_port": 5550,
+                    "data_port": 5560 + index,
+                    "coord_port": 18000 + index,
+                }
+            ],
+        }
+        for index, edge_id in enumerate(edge_ids)
+    ]
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "deployment": {
+                    "scene": "edge_share",
+                    "edges_num": len(edge_ids),
+                    "clouds_num": len(edge_ids),
+                    "data_plane_comm": "host",
+                    "data_plane_host": {"deployment": "in_process"},
+                },
+                "feature_ctrl": {"enable_early_recv": False},
+                "edges": edges,
+                "clouds": clouds,
+                "instance_links": [
+                    {"edge": edge_id, "cloud": edge_id} for edge_id in edge_ids
+                ],
+            },
+            sort_keys=False,
+        )
+    )
+
+
+def test_static_sparse_plan_uses_capacity_and_planned_frontend_count(
+    tmp_path: Any,
+) -> None:
+    yaml_path = tmp_path / "static_edge_share.yaml"
+    _static_sparse_edge_share_yaml(yaml_path, (0, 2, 5))
+    args = argparse.Namespace(
+        additional_config={
+            "lwd_config": {
+                "path": str(yaml_path),
+                "role": "edge",
+                "instance_id": 0,
+            }
+        },
+        api_server_count=None,
+    )
+
+    assert lwd_dispatch_attach_frontend(args) is False
+    assert args.api_server_count == LWD_API_MAX_FRONTENDS
+    assert args.lwd_attach_primary is True
+    replan = resolve_attach_plan(args)
+    assert replan is not None
+    assert replan.client_count == 3
+    assert replan.client_index == 0
+    assert replan.expected_client_indices == (2, 5)
+
+    attach_args = argparse.Namespace(
+        additional_config={
+            "lwd_config": {
+                "path": str(yaml_path),
+                "role": "edge",
+                "instance_id": 5,
+            }
+        },
+        api_server_count=None,
+    )
+    attach_plan = resolve_attach_plan(attach_args)
+    assert attach_plan is not None
+    assert attach_plan.mode == "attach"
+    assert attach_plan.client_index == 5
+    assert attach_plan.client_count == 3

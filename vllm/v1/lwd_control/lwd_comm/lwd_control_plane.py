@@ -27,7 +27,7 @@ import msgspec
 import zmq
 
 from vllm.config.lwd.topology import LwdConnectionId, LwdControlPlaneConfig
-from vllm.lwd_logger import lwd_file_logger, lwd_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_control.lwd_comm.lwd_handshake import (
     LwdCloudHandshake,
     LwdCloudHandshakeDecision,
@@ -176,13 +176,19 @@ class LwdEdgeControlPlaneSpec(LwdControlPlaneSpec):
     connection_ids: tuple[LwdConnectionId, ...] = ()
     cloud_dp_sizes: tuple[int, ...] = ()
     """DP size of each remote cloud, not the total number of connections."""
+    runtime_links: bool = False
+    """The plan membership runtime admits cloud links after startup."""
     session_id: str = ""
     """This edge engine process's generation, wired in by the engine;
     carried in every hello."""
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        if not self.cloud_endpoints and not isinstance(self.instance_id, str):
+        if (
+            not self.cloud_endpoints
+            and not isinstance(self.instance_id, str)
+            and not self.runtime_links
+        ):
             raise ValueError("[LWD] static edge control plane needs a cloud endpoint")
         if not self.connection_ids:
             object.__setattr__(
@@ -412,9 +418,7 @@ class LwdControlPlane(ABC):
             self._opened.set()
             return
         self._opened.set()
-        lwd_file_logger.info(
-            "[LWD][control-plane] %s opened %s", self._label, self.endpoint
-        )
+        lwd_logger.info("[LWD][control-plane] %s opened %s", self._label, self.endpoint)
         try:
             self._io_loop(transport, outbound)
         except Exception as e:
@@ -438,7 +442,7 @@ class LwdControlPlane(ABC):
             outbound.close(linger=0)
             raise
         tos = self.spec.ctrl_tos
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[LWD][qos] %s ctrl_plane links %s",
             self._label,
             "unmarked"
@@ -809,7 +813,7 @@ class LwdEdgeControlPlane(LwdControlPlane):
             self.spec.config.hello_retry_interval_s,
             self.spec.runner_kind,
         )
-        lwd_file_logger.info(
+        lwd_logger.info(
             "control plane %s: link %d added to %s (connection %s); handshake retrying",
             self._label,
             index,
@@ -1015,7 +1019,7 @@ class LwdEdgeControlPlane(LwdControlPlane):
             cloud = handshake.cloud
             if cloud is None or cloud in self._registered_peers:
                 continue
-            lwd_file_logger.info(
+            lwd_logger.info(
                 "[LWD][control-plane] %s: accepted by cloud %s, session %s",
                 self._label,
                 cloud,
@@ -1090,7 +1094,7 @@ class LwdEdgeControlPlane(LwdControlPlane):
             handshake.on_hello_sent(now)
             self._num_hellos_sent += 1
             if self._num_hellos_sent == 1:
-                lwd_file_logger.info(
+                lwd_logger.info(
                     "[LWD][control-plane] %s: hello sent to %s",
                     self._label,
                     self._endpoints,
@@ -1138,6 +1142,21 @@ class LwdCloudControlPlane(LwdControlPlane):
         with self._state_lock:
             return self._handshake.stale_peers(timeout_s)
 
+    def drop_stale_peers(self, timeout_s: float) -> tuple[LwdPeer, ...]:
+        """Drop timed-out sessions so a returning edge registers again.
+
+        A silent TCP path can leave the cloud-side session in place long
+        after the edge removed its local links. If the returning edge reuses
+        the same session and identity, an untouched session would make HELLO
+        a no-op and the engine would never resend scheduling limits.
+        """
+        with self._state_lock:
+            stale = self._handshake.stale_peers(timeout_s)
+            for peer in stale:
+                if self._handshake.drop_peer(peer) is not None:
+                    self._unregister_peer(peer, "peer liveness timed out")
+            return stale
+
     def _create_transport(self) -> LwdControlTransport:
         return LwdCloudTransport(self.endpoint)
 
@@ -1160,7 +1179,7 @@ class LwdCloudControlPlane(LwdControlPlane):
         with self._state_lock:
             decision = self._handshake.on_hello(identity, msg)
             if decision.registered is not None:
-                lwd_file_logger.info(
+                lwd_logger.info(
                     "[LWD][control-plane] %s: registered edge %s, session %s",
                     self._label,
                     decision.registered,

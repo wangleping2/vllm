@@ -14,9 +14,11 @@ from .topology import (
     LwdDPConnection,
     LwdGateway,
     LwdObservabilityConfig,
+    LwdStaticEdgeSharePlanUpdate,
     LwdTopology,
     LwdTopologyIncrement,
     LwdTopologyUpdateRejected,
+    diff_static_edge_share_plan,
     diff_topology,
 )
 
@@ -29,9 +31,11 @@ __all__ = [
     "LwdDPConnection",
     "LwdGateway",
     "LwdObservabilityConfig",
+    "LwdStaticEdgeSharePlanUpdate",
     "LwdTopology",
     "LwdTopologyIncrement",
     "LwdTopologyUpdateRejected",
+    "diff_static_edge_share_plan",
     "diff_topology",
     "log_lwd_config",
     "resolve_lwd_config",

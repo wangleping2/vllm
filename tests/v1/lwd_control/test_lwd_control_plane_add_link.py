@@ -20,7 +20,12 @@ from vllm.v1.lwd_control.lwd_comm.lwd_control_plane import (
     LwdEdgeControlPlane,
     LwdEdgeControlPlaneSpec,
 )
-from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdPeer
+from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import (
+    LWD_LINK_PROTOCOL_VERSION,
+    LwdLinkHello,
+    LwdPeer,
+    lwd_edge_identity,
+)
 
 _LWD_TEST_HOST = "127.0.0.1"
 _PORT_PLANNED = 15670
@@ -56,6 +61,83 @@ def _wait_for(predicate, timeout_s: float = _LWD_WAIT_S) -> None:
             return
         time.sleep(0.05)
     pytest.fail("condition not reached within the timeout")
+
+
+def test_static_plan_edge_plane_can_start_without_planned_cloud_endpoints() -> None:
+    spec = LwdEdgeControlPlaneSpec(
+        instance_id=0,
+        dp_rank=0,
+        dp_size=1,
+        cloud_endpoints=(),
+        runtime_links=True,
+    )
+    assert spec.cloud_endpoints == ()
+    with pytest.raises(ValueError, match="needs a cloud endpoint"):
+        LwdEdgeControlPlaneSpec(
+            instance_id=0,
+            dp_rank=0,
+            dp_size=1,
+            cloud_endpoints=(),
+        )
+
+
+class _RegistrationRecorder:
+    def __init__(self) -> None:
+        self.registrations: list[tuple[LwdPeer, str, str]] = []
+
+    def on_peer_up(self, peer, *, session_id: str, boot_id: str) -> None:  # noqa: ANN001
+        self.registrations.append((peer, session_id, boot_id))
+
+    def on_message(self, peer, payload: bytes) -> None:  # noqa: ANN001
+        return None
+
+    def on_fatal(self, reason: str) -> None:
+        return None
+
+    def on_tick(self) -> None:
+        return None
+
+
+class _RecordingTransport:
+    def __init__(self) -> None:
+        self.sent: list[tuple] = []
+
+    def send(self, kind, body: bytes, identity: bytes) -> bool:  # noqa: ANN001
+        self.sent.append((kind, body, identity))
+        return True
+
+
+def test_cloud_drops_stale_session_so_reconnect_reregisters() -> None:
+    listener = _RegistrationRecorder()
+    transport = _RecordingTransport()
+    cloud = LwdCloudControlPlane(
+        LwdCloudControlPlaneSpec(
+            instance_id=0,
+            dp_rank=0,
+            dp_size=1,
+            bind_endpoint="tcp://127.0.0.1:0",
+            expected_edge_ids=(3,),
+            boot_id="boot-a",
+        )
+    )
+    cloud._listener = listener
+    try:
+        identity = lwd_edge_identity(3, 0, "edge-session")
+        hello = LwdLinkHello(
+            link_version=LWD_LINK_PROTOCOL_VERSION,
+            instance_id=3,
+            dp_rank=0,
+            dp_size=1,
+            session_id="edge-session",
+        )
+        cloud._on_link_message(transport, identity, hello)
+        assert listener.registrations == [(LwdPeer(3, 0), "edge-session", "boot-a")]
+
+        assert LwdPeer(3, 0) in cloud.drop_stale_peers(-1.0)
+        cloud._on_link_message(transport, identity, hello)
+        assert len(listener.registrations) == 2
+    finally:
+        cloud.shutdown()
 
 
 def test_added_link_registers_and_carries_payloads() -> None:

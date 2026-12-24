@@ -24,7 +24,7 @@ from vllm.config.lwd import (
     diff_topology,
 )
 from vllm.exceptions import VLLMValidationError
-from vllm.lwd_logger import lwd_file_logger, lwd_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.multimodal.cache import MultiModalCacheMissError
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.engine import EngineCoreRequest, EngineCoreRequestType
@@ -163,7 +163,7 @@ class LwdBaseEngineCore(EngineCoreProc):
             dp_rank = vllm_config.parallel_config.data_parallel_index
             connections = tuple(
                 connection
-                for connection in self.lwd_config.connections
+                for connection in self.lwd_config.initial_connections
                 if connection.connection_id.dp_idx == dp_rank
             )
             lwd_observability.configure(
@@ -192,7 +192,7 @@ class LwdBaseEngineCore(EngineCoreProc):
             # means the gate read a different scene/comm than the
             # deployment intends, and every later "why didn't the edge see
             # the new cloud" question starts at this line.
-            lwd_file_logger.info(
+            lwd_logger.info(
                 "[LWD] topology watch NOT started: role=%s scene=%s host_comm=%s",
                 self.lwd_config.role,
                 self.lwd_config.topology.deployment.scene,
@@ -214,7 +214,10 @@ class LwdBaseEngineCore(EngineCoreProc):
         applies only the connections of its own instance (see the apply
         hooks). Device comm never watches — the HCCL path stays
         untouched."""
-        if self.lwd_config.topology.dynamic_membership:
+        if (
+            self.lwd_config.topology.dynamic_membership
+            or self.lwd_config.topology.is_static_edge_share_plan
+        ):
             return False
         scene = self.lwd_config.topology.deployment.scene
         return self.lwd_config.topology.is_host_comm and (
@@ -238,7 +241,7 @@ class LwdBaseEngineCore(EngineCoreProc):
             name="lwd-topology-watch",
             daemon=True,
         ).start()
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[LWD] topology file watch up: %s (every %.1fs)",
             self.lwd_config.path,
             _LWD_TOPOLOGY_POLL_INTERVAL_S,
@@ -320,7 +323,7 @@ class LwdBaseEngineCore(EngineCoreProc):
         default only records the detection — the shared edge builds the
         control-plane and data-plane links, and the shared cloud grows its
         allowlist and listener, each in its override."""
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[LWD] topology increment recorded (role=%s has no runtime apply yet)",
             self.lwd_config.role,
         )
@@ -347,7 +350,7 @@ class LwdBaseEngineCore(EngineCoreProc):
         )
         self._lwd_control_plane = plane
         self._lwd_sender = plane.start(_LwdEngineListener(self))
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[comm] control plane dp%d/%d started on %s",
             dp_rank,
             self._lwd_dp_size,

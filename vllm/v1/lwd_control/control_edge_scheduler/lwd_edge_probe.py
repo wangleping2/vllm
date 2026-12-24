@@ -108,7 +108,7 @@ class LwdEdgeProbeManager:
         self._processor_fingerprint = processor_fingerprint
         self._tenant_key: bytes | None = None
         self._targets: dict[LwdConnectionId, str] = {}
-        for connection in vllm_config.lwd_config.connections:
+        for connection in vllm_config.lwd_config.initial_connections:
             connection_id = connection.connection_id
             cloud = connection.cloud
             url = cloud.coord_url or f"http://{cloud.addr}:{cloud.coord_port}"

@@ -691,6 +691,7 @@ def _cloud_registration_engine(
     )
     topology = SimpleNamespace(
         is_host_comm=sidecar,
+        is_static_edge_share_plan=False,
         deployment=SimpleNamespace(
             data_plane_host=SimpleNamespace(
                 deployment="sidecar" if sidecar else "in_process"
@@ -749,6 +750,23 @@ def test_sidecar_reset_only_runs_after_the_first_registration(
     assert engine._lwd_ledger.pending_seqnos == {}
     assert CONNECTION not in engine._lwd_ledger.failed_connections
     assert len(sent) == 2
+
+
+def test_static_plan_host_peer_reset_rebaselines_the_in_process_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The static plan reuses numeric connections; a fresh edge incarnation
+    must reset the in-process early-recv sequence state, not only sidecar."""
+    engine, _, _ = _cloud_registration_engine(
+        monkeypatch, sidecar=False, rpc_result=[None, True]
+    )
+    topology = engine.lwd_config.topology
+    topology.is_host_comm = True
+    topology.is_static_edge_share_plan = True
+    topology.deployment.data_plane_host.deployment = "in_process"
+
+    assert engine._lwd_reset_host_peer(CONNECTION) is True
+    assert engine.model_executor.calls == [("lwd_reset_peer_connection", (CONNECTION,))]
 
 
 def test_sidecar_reset_failure_marks_the_connection_failed(

@@ -103,3 +103,14 @@ class LwdConfig:
             for identity in self.topology.engine_members(self.role, self.instance_id)
             for connection in self.topology.connections(self.role, identity)
         )
+
+    @property
+    def initial_connections(self) -> tuple[LwdDPConnection, ...]:
+        """Connections present before the runtime admits any pair.
+
+        The static plan membership engine starts with no active pair; its
+        edge-0 member runtime admits connections as clouds become ready.
+        """
+        if self.topology.is_static_edge_share_plan and self.role == "edge":
+            return ()
+        return self.connections

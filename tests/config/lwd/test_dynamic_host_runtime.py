@@ -136,6 +136,7 @@ def _load_host_channels() -> types.SimpleNamespace:
             "get_current_vllm_config": lambda: None,
             "get_tensor_model_parallel_rank": lambda: 0,
             "logger": _Logger(),
+            "lwd_logger": _Logger(),
             "hash_layer_count": lambda config: 0,
             "register_data_plane_add_hook": lambda hook: None,
             "ucx_block_policy": types.SimpleNamespace(
@@ -458,6 +459,7 @@ def test_connection_reset_recovers_sequence_and_failure_state() -> None:
     scope: dict[str, Any] = {
         "threading": __import__("threading"),
         "logger": _Logger(),
+        "lwd_logger": _Logger(),
         "lwd_observability": types.SimpleNamespace(count=lambda *args: None),
     }
     exec(compile(module, str(source), "exec"), scope)

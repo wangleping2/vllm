@@ -30,7 +30,7 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from vllm.lwd_logger import lwd_file_logger, lwd_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_control.control_cloud_scheduler.prefix.lwd_probe_answer import (
     lwd_answer_probe,
 )
@@ -85,6 +85,7 @@ class LwdCloudControlBridge:
         command_queue: Any,
         event_queue: Any,
         membership_reporter: Any | None = None,
+        static_plan_cloud: Any | None = None,
     ) -> None:
         if isinstance(command_queue, (list, tuple)):
             self._command_queues = list(command_queue)
@@ -94,6 +95,7 @@ class LwdCloudControlBridge:
             raise ValueError("cloud control requires at least one command queue")
         self._event_queue = event_queue
         self._membership_reporter = membership_reporter
+        self._static_plan_cloud = static_plan_cloud
         self._probe_futures: dict[str, tuple[int, asyncio.Future[LwdProbeResult]]] = {}
         self._usage_futures: dict[str, _LwdUsageRegistration] = {}
         self._prefix_nonce = 0
@@ -319,6 +321,18 @@ class LwdCloudControlBridge:
             except queue.Empty:
                 continue
             kind = event.get("type")
+            if kind == "static_plan_peer_lost":
+                edge_id = event.get("edge_id")
+                dp_idx = event.get("dp_idx")
+                if (
+                    self._static_plan_cloud is not None
+                    and isinstance(edge_id, int)
+                    and not isinstance(edge_id, bool)
+                    and isinstance(dp_idx, int)
+                    and not isinstance(dp_idx, bool)
+                ):
+                    self._static_plan_cloud.report_lost_edge_peer(edge_id, dp_idx)
+                continue
             if kind in (
                 "membership_ready",
                 "membership_released",
@@ -730,7 +744,9 @@ class LwdCloudControlHandle:
 def _dynamic_cloud(vllm_config: Any) -> tuple[Any | None, Any | None]:
     lwd_config = vllm_config.lwd_config
     parallel_config = vllm_config.parallel_config
-    if not lwd_config.topology.dynamic_membership:
+    topology = lwd_config.topology
+    static_plan = topology.is_static_edge_share_plan
+    if not topology.dynamic_membership and not static_plan:
         return None, None
     from vllm.v1.lwd_control.lwd_dynamic_membership import (
         LwdCloudDescriptor,
@@ -738,27 +754,56 @@ def _dynamic_cloud(vllm_config: Any) -> tuple[Any | None, Any | None]:
         LwdDPEndpoint,
         LwdLocalCloud,
     )
+    from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_static_plan import (
+        LwdStaticPlanCloud,
+        lwd_static_cloud_name,
+        lwd_static_edge_name,
+        lwd_static_plan_coord_endpoint,
+    )
 
-    topology = lwd_config.topology
-    name = lwd_config.instance.name
-    assert name is not None
+    if static_plan:
+        instance = lwd_config.instance
+        name = lwd_static_cloud_name(instance.id)
+        cloud_dps = instance.dp
+        coord_addr, coord_port = lwd_static_plan_coord_endpoint(cloud_dps[0])
+        allowed_edges = {
+            lwd_static_edge_name(link.edge)
+            for link in topology.instance_links or ()
+            if link.cloud == instance.id
+        }
+        cloud_type: type[Any] = LwdStaticPlanCloud
+    else:
+        name = lwd_config.instance.name
+        assert name is not None
+        cloud_dps = topology.dp
+        coord_addr = topology.dp[0].addr
+        coord_port = topology.dp[0].coord_port
+        allowed_edges = set()
+        cloud_type = LwdLocalCloud
     fingerprint = compute_processor_fingerprint(vllm_config.model_config)
     descriptor = LwdCloudDescriptor(
         protocol_version=1,
         cloud_name=name,
         boot_id=uuid.uuid4().hex,
         config_revision=topology.digest,
-        coord_addr=topology.dp[0].addr,
-        coord_port=topology.dp[0].coord_port,
+        coord_addr=coord_addr,
+        coord_port=coord_port,
         capability_digest=f"{topology.digest}:{fingerprint.hex()}",
         dp=tuple(
             LwdDPEndpoint(dp.dp_idx, dp.addr, dp.ctrl_port, dp.data_port)
-            for dp in topology.dp
+            for dp in cloud_dps
         ),
     )
-    cloud = LwdLocalCloud(descriptor)
+    if static_plan:
+        cloud = cloud_type(
+            descriptor,
+            allowed_edges,
+            peer_liveness_timeout_s=(topology.control_plane.peer_liveness_timeout_s),
+        )
+    else:
+        cloud = cloud_type(descriptor)
     startup = (
-        LwdCloudStartup(cloud, range(len(topology.dp)))
+        LwdCloudStartup(cloud, range(len(cloud_dps)))
         if parallel_config.data_parallel_rank == 0
         else None
     )
@@ -773,7 +818,9 @@ def start_lwd_cloud_control_server(
     if lwd_config is None:
         return None, None
     coord_cfg = getattr(lwd_config, "coordination", None)
-    if coord_cfg is None or not coord_cfg.enabled or lwd_config.role != "cloud":
+    if lwd_config.role != "cloud":
+        return None, None
+    if coord_cfg is None or not coord_cfg.enabled:
         return None, None
 
     cloud_dps = tuple(lwd_config.instance.dp)
@@ -786,6 +833,10 @@ def start_lwd_cloud_control_server(
         lwd_local_dps,
         mount_lwd_dynamic_membership,
     )
+    from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_static_plan import (
+        lwd_static_plan_mark_ready,
+        lwd_static_plan_mark_released,
+    )
 
     parallel_config = vllm_config.parallel_config
     local_dps = lwd_local_dps(
@@ -795,6 +846,7 @@ def start_lwd_cloud_control_server(
     )
     sockets = _bind_control_sockets(coord_cfg.listen_host, local_dps)
     dynamic_cloud, dynamic_startup = _dynamic_cloud(vllm_config)
+    plan_membership = lwd_config.topology.is_static_edge_share_plan
 
     import uvicorn
 
@@ -810,7 +862,7 @@ def start_lwd_cloud_control_server(
     event_queue = mp_ctx.Queue()
     report_router = None
     membership_reporter = None
-    if dynamic_cloud is not None:
+    if dynamic_cloud is not None and not plan_membership:
         report_router = LwdMembershipReportRouter(
             dynamic_cloud,
             dynamic_cloud.descriptor.coord_addr,
@@ -827,7 +879,10 @@ def start_lwd_cloud_control_server(
             report_router.submit, complete_report
         )
     bridge = LwdCloudControlBridge(
-        command_queues, event_queue, membership_reporter=membership_reporter
+        command_queues,
+        event_queue,
+        membership_reporter=membership_reporter,
+        static_plan_cloud=dynamic_cloud if plan_membership else None,
     )
     bridge.start()
     cloud_probe_timeout = max(coord_cfg.probe_timeout - PROBE_HEADROOM_S, 1.0)
@@ -889,17 +944,26 @@ def start_lwd_cloud_control_server(
             named_identities=lwd_config.topology.dynamic_membership,
         )
         if dynamic_cloud is not None:
-            assert report_router is not None
-            mount_lwd_dynamic_membership(
-                app,
-                dynamic_cloud,
-                dp_idx=dp.dp_idx,
-                on_prepare=partial(handle_dynamic, dp.dp_idx, "prepare"),
-                on_release=partial(handle_dynamic, dp.dp_idx, "release"),
-                on_ready=partial(report_router.submit, "membership_ready"),
-                on_released=partial(report_router.submit, "membership_released"),
-                on_timeout=partial(report_router.submit, "membership_timeout"),
-            )
+            if plan_membership:
+                mount_lwd_dynamic_membership(
+                    app,
+                    dynamic_cloud,
+                    dp_idx=dp.dp_idx,
+                    on_prepare=partial(lwd_static_plan_mark_ready, dynamic_cloud),
+                    on_release=partial(lwd_static_plan_mark_released, dynamic_cloud),
+                )
+            else:
+                assert report_router is not None
+                mount_lwd_dynamic_membership(
+                    app,
+                    dynamic_cloud,
+                    dp_idx=dp.dp_idx,
+                    on_prepare=partial(handle_dynamic, dp.dp_idx, "prepare"),
+                    on_release=partial(handle_dynamic, dp.dp_idx, "release"),
+                    on_ready=partial(report_router.submit, "membership_ready"),
+                    on_released=partial(report_router.submit, "membership_released"),
+                    on_timeout=partial(report_router.submit, "membership_timeout"),
+                )
         servers.append(uvicorn.Server(uvicorn.Config(app, log_level="warning")))
 
     loop = asyncio.new_event_loop()
@@ -975,7 +1039,7 @@ def start_lwd_cloud_control_server(
             startup_errors[0]
         )
     atexit.register(close)
-    lwd_file_logger.info(
+    lwd_logger.info(
         "[LWD] cloud control HTTP ready on %s ports=%s cloud_id=%s dp_size=%d mode=%s",
         coord_cfg.listen_host,
         [dp.coord_port for dp in local_dps],

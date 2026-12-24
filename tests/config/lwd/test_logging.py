@@ -134,6 +134,11 @@ def _host_topology_file(directory: Path) -> Path:
         for dp in cloud["dp"]:
             dp["data_port"] = port
             port += 1
+    if deployment["scene"] == "edge_share":
+        for cloud in raw["clouds"]:
+            cloud.setdefault(
+                "coordination", {"enabled": True, "listen_host": "0.0.0.0"}
+            )
     path = directory / "host_topology.yaml"
     path.write_text(yaml.safe_dump(raw))
     return path

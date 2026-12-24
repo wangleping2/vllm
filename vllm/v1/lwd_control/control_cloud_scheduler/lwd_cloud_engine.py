@@ -30,7 +30,7 @@ import torch
 from vllm.config.lwd import LwdConnectionId, LwdTopologyIncrement
 from vllm.config.lwd.topology import LwdDP, LwdDPConnection
 from vllm.distributed.lwd.lwd_payload_scrambler import lwd_register_scramble_peer
-from vllm.lwd_logger import lwd_file_logger, lwd_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.engine import EngineCoreRequestType
@@ -218,7 +218,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             self._lwd_done_mqs[connection] = MessageQueue.create_from_handle(
                 handles[0], 0
             )
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[LWD][pre-recv] %d hint MQ(s) created, done MQs attached via RPC",
             len(self._lwd_hint_mqs),
         )
@@ -374,7 +374,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         # reservation, routing and coordinator state therefore have one owner:
         # the engine thread, same as the native scheduler and KV manager.
         plane = self._lwd_start_control_plane(generation=self._lwd_boot_id)
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[LWD][cloud] engine assembled: control plane on %s", plane.endpoint
         )
         # The liveness epoch / scramble generation `self._lwd_boot_id` was
@@ -392,14 +392,17 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
     def _lwd_decode(self, payload: bytes) -> tuple[LwdMessage, LwdExtra]:
         return lwd_decode_edge_to_cloud(payload)
 
-    def _lwd_reset_sidecar_peer(self, connection: LwdConnectionId) -> bool | None:
-        """Reset an idle sidecar connection after a fresh Edge registration."""
+    def _lwd_reset_host_peer(self, connection: LwdConnectionId) -> bool | None:
+        """Reset a host connection after a fresh Edge registration."""
         topology = self.lwd_config.topology
         host_plane = topology.deployment.data_plane_host
         if (
             not topology.is_host_comm
             or host_plane is None
-            or host_plane.deployment != "sidecar"
+            or (
+                host_plane.deployment != "sidecar"
+                and not topology.is_static_edge_share_plan
+            )
         ):
             return None
         try:
@@ -408,13 +411,13 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             )
         except Exception:
             lwd_logger.exception(
-                "[LWD][cloud] sidecar peer reset failed for %s", connection
+                "[LWD][cloud] host peer reset failed for %s", connection
             )
             return False
         reset_count = sum(result is True for result in results)
         if reset_count != 1:
             lwd_logger.error(
-                "[LWD][cloud] sidecar peer reset for %s expected one endpoint "
+                "[LWD][cloud] host peer reset for %s expected one endpoint "
                 "worker, got %d",
                 connection,
                 reset_count,
@@ -435,7 +438,12 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         lwd_register_scramble_peer(connection, session_id=session_id, boot_id=boot_id)
         self._lwd_peer_generations[connection] = (session_id, boot_id)
         is_restart = connection in self._lwd_seen_connections
-        reset_result = self._lwd_reset_sidecar_peer(connection) if is_restart else None
+        if is_restart and self.lwd_config.topology.is_static_edge_share_plan:
+            # The previous edge incarnation's requests cannot complete through
+            # the new numeric connection; free their Cloud seats before the
+            # new session starts admitting work.
+            self._lwd_retire_connection_requests(connection)
+        reset_result = self._lwd_reset_host_peer(connection) if is_restart else None
         if reset_result is False:
             # Do not hang the next request behind a failed reset: admission
             # will fail it explicitly. A later fresh session may retry.
@@ -464,7 +472,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                     self._lwd_engine_index,
                 )
             )
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[LWD][cloud] edge %s registered; scheduling limits sent: %s",
             peer,
             self._lwd_cloud_params,
@@ -673,7 +681,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 register_hint_sender(
                     lambda hint, mq=hint_mq: mq.enqueue(hint), connection
                 )
-            lwd_file_logger.info(
+            lwd_logger.info(
                 "[LWD][pre-recv] hint senders registered for %d connection(s)",
                 len(self._lwd_hint_mqs),
             )
@@ -1267,6 +1275,30 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 (EngineCoreRequestType.WAKEUP, _LWD_HEARTBEAT_TICK)
             )
 
+    def _lwd_report_static_plan_peer_liveness(self) -> None:
+        """Tell the static plan session when one cloud DP loses an edge peer."""
+        if not self.lwd_config.topology.is_static_edge_share_plan:
+            return
+        event_queue = getattr(self, "cloud_control_event_queue", None)
+        if event_queue is None:
+            return
+        timeout_s = self.lwd_config.topology.control_plane.peer_liveness_timeout_s
+        try:
+            stale = self._lwd_control_plane.drop_stale_peers(timeout_s)
+        except Exception:
+            lwd_logger.exception("[LWD][cloud] failed to check stale edge peers")
+            return
+        for peer in stale:
+            if isinstance(peer.instance_id, int):
+                self._lwd_retire_connection_requests(self._lwd_connection_of(peer))
+                event_queue.put(
+                    {
+                        "type": "static_plan_peer_lost",
+                        "edge_id": peer.instance_id,
+                        "dp_idx": self._lwd_engine_index,
+                    }
+                )
+
     def _lwd_send_heartbeat_if_due(self) -> None:
         """Engine thread: one liveness beat per hello interval to every
         registered edge. Dropped (not retried) on a full outbound queue:
@@ -1297,6 +1329,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             self._lwd_boot_id,
             len(self._lwd_edges),
         )
+        self._lwd_report_static_plan_peer_liveness()
 
     def step(self):
         """Same for the synchronous step path: drain the watermark at

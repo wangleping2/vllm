@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -42,6 +43,7 @@ class _LwdCloudSession:
     ready_dps: set[int] = field(default_factory=set)
     released_dps: set[int] = field(default_factory=set)
     draining: bool = False
+    created_at: float = field(default_factory=time.monotonic)
 
     @property
     def status(self) -> LwdSessionState:
@@ -152,6 +154,28 @@ class LwdLocalCloud:
                 self._released[request.edge_name] = request
                 return LwdSessionState.DOWN
             return session.status
+
+    def report_peer_lost(
+        self, edge_name: str, dp_idx: int, *, min_session_age_s: float = 0.0
+    ) -> None:
+        """Drain the owning session after one cloud DP loses its edge peer."""
+        with self._lock:
+            session = self._sessions.get(edge_name)
+            if session is None:
+                return
+            if time.monotonic() - session.created_at < min_session_age_s:
+                # A stale control-plane peer from the previous incarnation can
+                # be reported just after the edge installed its new session.
+                # Do not let that old loss drain the fresh session.
+                return
+            request = session.request
+            if dp_idx not in request.dp_indices:
+                return
+            session.draining = True
+            session.released_dps.add(dp_idx)
+            if session.released_dps == set(request.dp_indices):
+                del self._sessions[edge_name]
+                self._released[edge_name] = request
 
     def _check_descriptor(self, request: LwdPrepareRequest) -> None:
         if request.cloud_name != self.descriptor.cloud_name:

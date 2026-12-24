@@ -324,6 +324,11 @@ def host_payload(name: str = "s2_edge_share_2dp.yaml") -> dict:
         for dp in cloud["dp"]:
             dp["data_port"] = port
             port += 1
+    if deployment["scene"] == "edge_share":
+        for cloud in raw["clouds"]:
+            cloud.setdefault(
+                "coordination", {"enabled": True, "listen_host": "0.0.0.0"}
+            )
     return raw
 
 

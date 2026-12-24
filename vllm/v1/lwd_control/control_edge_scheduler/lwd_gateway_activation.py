@@ -72,7 +72,7 @@ class LwdGatewayActivationManager:
         self._silent_clouds: frozenset[int | str] = frozenset()
         self._targets = tuple(
             connection.connection_id
-            for connection in vllm_config.lwd_config.connections
+            for connection in vllm_config.lwd_config.initial_connections
         )
 
     @property
