@@ -1439,10 +1439,8 @@ def launch_core_engines(
             coordinator,
             addresses,
             tensor_queue,
-            dynamic_membership_startup=(
-                local_engine_manager.dynamic_membership_startup
-                if local_engine_manager is not None
-                else None
+            dynamic_membership_startup=getattr(
+                local_engine_manager, "dynamic_membership_startup", None
             ),
         )
         yield launch

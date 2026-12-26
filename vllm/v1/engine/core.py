@@ -1642,7 +1642,9 @@ class EngineCoreProc(EngineCore):
         vllm_config: VllmConfig = kwargs["vllm_config"]
         if logging_config := getattr(vllm_config, "logging_config", None):
             configure_logging(logging_config)
-        configure_lwd_log_file(vllm_config.lwd_config, process_kind="engine_core")
+        configure_lwd_log_file(
+            getattr(vllm_config, "lwd_config", None), process_kind="engine_core"
+        )
 
         # Ensure we can serialize transformer config after spawning
         maybe_register_config_serialize_by_value()
@@ -1722,7 +1724,7 @@ class EngineCoreProc(EngineCore):
             signal.signal(signal.SIGINT, signal_handler)
 
             parallel_config.data_parallel_index = dp_rank
-            lwd = vllm_config.lwd_config
+            lwd = getattr(vllm_config, "lwd_config", None)
             if lwd is not None:
                 # LWD cloud engines are one per DP rank regardless of MoE:
                 # a MoE cloud keeps the native DP semantics (wave state
@@ -1780,7 +1782,7 @@ class EngineCoreProc(EngineCore):
                     engine_core = LwdCloudEngineCore(
                         *args, engine_index=dp_rank, lwd_dp_size=lwd_dp_size, **kwargs
                     )
-            elif vllm_config.model_config.is_moe and data_parallel:
+            elif data_parallel and vllm_config.model_config.is_moe:
                 # Native MoE DP: set data parallel rank for this engine process.
                 parallel_config.data_parallel_rank = dp_rank
                 engine_core = DPEngineCoreProc(*args, **kwargs)
@@ -1789,7 +1791,7 @@ class EngineCoreProc(EngineCore):
                 # Note that parallel_config.data_parallel_index will still reflect
                 # the original DP rank.
                 parallel_config.reconfigure_for_independent_dp_rank()
-                engine_core = EngineCoreProc(*args, **kwargs)
+                engine_core = EngineCoreProc(*args, engine_index=dp_rank, **kwargs)
 
             assert engine_core is not None
 
